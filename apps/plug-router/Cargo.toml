@@ -9,14 +9,24 @@ description = "Cross-platform smart-plug application for parent routers and alwa
 [features]
 default = []
 router = ["router-app/router", "zigbee-runtime/router"]
+# Green Power Proxy Basic on endpoint 242. The composition root must attach a
+# durable Proxy Table store to the router before constructing `PlugRouterApp`.
+green-power = [
+    "router",
+    "dep:zigbee-zcl",
+    "router-app/green-power",
+    "zigbee-runtime/green-power",
+]
 
 [dependencies]
+embedded-storage.workspace = true
 router-app.workspace = true
 zigbee-mac.workspace = true
 zigbee-plug-controller.workspace = true
 zigbee-plug-core.workspace = true
 zigbee-plug-profile.workspace = true
 zigbee-runtime.workspace = true
+zigbee-zcl = { workspace = true, optional = true }
 
 [dev-dependencies]
 zigbee-aps.workspace = true
@@ -28,6 +38,10 @@ zigbee-zcl.workspace = true
 [[test]]
 name = "lifecycle"
 required-features = ["router"]
+
+[[test]]
+name = "green_power"
+required-features = ["green-power"]
 
 [lints]
 workspace = true

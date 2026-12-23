@@ -1,74 +1,34 @@
-//! Shared TLSR8258 startup plumbing for both product families.
-//!
-//! Network lifecycle is owned by `plug-router-app` layered on
-//! `router-app::ParentRouterApp`; this module retains only geometry-aware
-//! MAC and flash-voltage setup.
+//! Geometry-aware factory identity and flash-voltage setup.
 
-use tlsr8258_hal::flash::FlashGeometry;
-use zigbee_mac::telink::TelinkMac;
+use tlsr8258_hal::flash::{FlashGeometry, IEEE_SOURCE_FACTORY};
 
-/// Construct a [`TelinkMac`] from the product's declared flash capacity,
-/// using the upstream geometry-aware factory-identity primitives
-/// (`tlsr8258_hal::flash::FlashGeometry`,
-/// `zigbee_mac::telink::TelinkMac::new_for_flash_geometry`).
+/// Attempts to read the factory address before the plug gives up.
+const IDENTITY_ATTEMPTS: usize = 5;
+
+/// Read the factory EUI-64 of the product's declared flash geometry.
 ///
-/// # Why this replaced the earlier compile-time capacity gate
+/// The fitted JEDEC capacity is verified before the factory sector is read, so
+/// an image built for the other capacity cannot accept ordinary flash bytes as
+/// an identity.
 ///
-/// Previously, the only available upstream primitive
-/// (`tlsr8258_hal::flash::factory_ieee`) was hardcoded to the legacy
-/// TB-04 512 KiB Telink factory-sector address (`0x76000`) with no
-/// geometry parameter, so this crate blocked every non-512-KiB product at
-/// compile time rather than risk silently reading a "plausible but
-/// incorrect" identity from the wrong sector.
-///
-/// The upstream HAL and `zigbee-mac` now expose geometry-aware
-/// alternatives: [`FlashGeometry::from_capacity`] maps a product's byte
-/// capacity to its `FlashGeometry` (`KiB512`/`MiB1`/`MiB2`/`MiB4`, each
-/// with its own factory-EUI and ADC-calibration address —
-/// `flash::FlashGeometry::adc_calibration_address`), and
-/// [`TelinkMac::new_for_flash_geometry`] verifies the *fitted* JEDEC flash
-/// against that geometry before reading its factory sector, returning
-/// `Err` rather than a value if the fitted part does not actually match.
-/// This finally makes runtime detection of "wrong sector" possible, so a
-/// compile-time block is no longer the only safe option.
-///
-/// # Failure handling
-///
-/// Returns `None` — the caller's fail-closed path, not a fabricated
-/// identity — when either:
-/// - `capacity` does not correspond to any known `FlashGeometry` (product
-///   metadata error: [`FlashGeometry::from_capacity`] returned `None`), or
-/// - the fitted flash's JEDEC capacity does not match the product-selected
-///   geometry, or any other `FlashError` from
-///   [`TelinkMac::new_for_flash_geometry`] (e.g. a future flash-voltage
-///   guard failure) — that error is intentionally not exposed further,
-///   since every call site's only correct response is the same
-///   diverging fail-closed sequence.
-///
-/// No per-product EUI byte offset is applied anywhere in this path: only
-/// one product's firmware ever runs on a given physical part at a time,
-/// so there is no real identity collision to avoid, and perturbing a
-/// factory-assigned (or HAL flash-UID-derived) EUI-64 would corrupt its
-/// OUI/U-L-bit structure and force a spurious new Zigbee identity on every
-/// reflash for no benefit.
-///
-/// Also returns the resolved factory EUI-64 alongside the constructed
-/// `TelinkMac`: `zigbee_runtime`'s
-/// `reset_security_state_if_identity_changed` needs that address as a
-/// plain value to detect a reprogrammed/replaced part, and `TelinkMac`
-/// itself exposes no public getter for the address it was built with.
-/// This does perform the factory-sector read twice (once directly via
-/// `factory_ieee_for`, once inside `TelinkMac::new_for_flash_geometry`),
-/// but both reads are deterministic and geometry-verified, so the two
-/// values are always identical — the minor redundant flash read at
-/// startup is preferred over re-deriving `TelinkMac` construction outside
-/// its own constructor.
-pub fn mac_for_product(flash_capacity: u32) -> Option<(TelinkMac, [u8; 8])> {
+/// Only the factory address counts, read twice with the same result. The HAL
+/// would otherwise substitute an address derived from the flash ID, or one
+/// constant shared by all chips. The plug would then discard its network
+/// because it believes to be another device. `None` is the caller's
+/// fail-closed path: relay off, network state untouched.
+pub fn factory_ieee(flash_capacity: u32) -> Option<[u8; 8]> {
     let geometry = FlashGeometry::from_capacity(flash_capacity as usize)?;
-    let mut ieee_address = [0u8; 8];
-    tlsr8258_hal::flash::factory_ieee_for(geometry, &mut ieee_address).ok()?;
-    let mac = TelinkMac::new_for_flash_geometry(geometry).ok()?;
-    Some((mac, ieee_address))
+    let mut previous = None;
+    for _ in 0..IDENTITY_ATTEMPTS {
+        let mut address = [0u8; 8];
+        let source = tlsr8258_hal::flash::factory_ieee_for(geometry, &mut address);
+        let current = (source == Ok(IEEE_SOURCE_FACTORY)).then_some(address);
+        if current.is_some() && current == previous {
+            return current;
+        }
+        previous = current;
+    }
+    None
 }
 
 /// Install Telink's real Zbit flash-voltage guard — an ADC-sampled,

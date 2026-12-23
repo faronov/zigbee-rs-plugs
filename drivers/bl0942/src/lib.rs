@@ -1,9 +1,21 @@
 //! BL0942 UART protocol and fixed-point measurement conversion.
 //!
 //! The transport is deliberately abstract: firmware writes command arrays and
-//! feeds received bytes into [`StreamParser`].
+//! feeds received bytes into [`StreamParser`], or lets [`Link`] run the
+//! request/response exchange and judge each frame with [`Plausibility`].
+//!
+//! The receive path avoids division, so it can run in an interrupt of a core
+//! without a divider.
 
 #![no_std]
+
+mod link;
+mod plausibility;
+
+pub use link::{
+    Link, LinkEvent, Port, PortError, REQUEST_INTERVAL_MS, RESPONSE_DEADLINE_MS, Reading,
+};
+pub use plausibility::{FAST_FRAMES, FROZEN_FRAMES, Implausible, Plausibility, Verdict};
 
 pub const READ_COMMAND: u8 = 0x58;
 pub const WRITE_COMMAND: u8 = 0xA8;
@@ -15,7 +27,8 @@ pub const COUNTER_MODULUS: u32 = 1 << 24;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
     InvalidAddress,
-    ZeroReference,
+    /// A calibration factor is zero or outside the fixed-point range.
+    InvalidReference,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,14 +69,22 @@ impl RawFrame {
             status: bytes[19],
         })
     }
+
+    /// Mains frequency, `None` while the chip measures none.
+    pub const fn frequency_millihz(&self) -> Option<u32> {
+        match self.frequency_period {
+            0 => None,
+            period => Some(1_000_000_000 / period as u32),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Calibration {
-    pub voltage_counts_per_volt: u32,
-    pub current_counts_per_amp: u32,
-    pub power_counts_per_watt: u32,
-    pub energy_counts_per_kwh: u32,
+    voltage_scale: Scale,
+    current_scale: Scale,
+    power_scale: Scale,
+    energy_counts_per_kwh: u32,
 }
 
 impl Calibration {
@@ -73,17 +94,20 @@ impl Calibration {
         power_counts_per_watt: u32,
         energy_counts_per_kwh: u32,
     ) -> Result<Self, ConfigError> {
-        if voltage_counts_per_volt == 0
-            || current_counts_per_amp == 0
-            || power_counts_per_watt == 0
-            || energy_counts_per_kwh == 0
-        {
-            return Err(ConfigError::ZeroReference);
+        let (Some(voltage_scale), Some(current_scale), Some(power_scale)) = (
+            Scale::new(voltage_counts_per_volt),
+            Scale::new(current_counts_per_amp),
+            Scale::new(power_counts_per_watt),
+        ) else {
+            return Err(ConfigError::InvalidReference);
+        };
+        if energy_counts_per_kwh == 0 {
+            return Err(ConfigError::InvalidReference);
         }
         Ok(Self {
-            voltage_counts_per_volt,
-            current_counts_per_amp,
-            power_counts_per_watt,
+            voltage_scale,
+            current_scale,
+            power_scale,
             energy_counts_per_kwh,
         })
     }
@@ -91,56 +115,78 @@ impl Calibration {
     /// Reference values for a common 1 mOhm shunt and 5x390 kOhm/510 Ohm
     /// voltage divider. Production devices should be calibrated individually.
     pub const fn common_reference_board() -> Self {
-        Self {
-            voltage_counts_per_volt: 15_883,
-            current_counts_per_amp: 251_066,
-            power_counts_per_watt: 623,
-            energy_counts_per_kwh: 5_347,
+        match Self::new(15_883, 251_066, 623, 5_347) {
+            Ok(calibration) => calibration,
+            Err(_) => panic!("reference calibration is valid"),
         }
+    }
+
+    pub const fn energy_counts_per_kwh(&self) -> u32 {
+        self.energy_counts_per_kwh
     }
 }
 
+/// The values protection needs, in engineering units.
+///
+/// The frequency is [`RawFrame::frequency_millihz`]; energy is accumulated by
+/// [`EnergyTracker`] because the chip's 24-bit counter wraps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Measurement {
     pub voltage_mv: u32,
     pub current_ma: u32,
+    /// The fast current register on the scale of `current_ma`. It reads 0.363
+    /// times the current.
+    pub fast_current_ma: u32,
     pub active_power_mw: i32,
-    pub frequency_millihz: Option<u32>,
-    /// Energy represented by the current 24-bit chip counter value.
-    ///
-    /// This wraps with the hardware counter and is not a lifetime total.
-    /// Use [`EnergyTracker`] for monotonic, persistable energy.
-    pub counter_energy_uwh: u64,
-    pub status: u8,
 }
 
 impl Measurement {
-    pub fn from_raw(frame: RawFrame, calibration: Calibration) -> Self {
+    pub const fn from_raw(frame: RawFrame, calibration: Calibration) -> Self {
+        let power = calibration
+            .power_scale
+            .apply(frame.active_power.unsigned_abs()) as i32;
         Self {
-            voltage_mv: scale_unsigned(
-                frame.voltage_rms,
-                1_000,
-                calibration.voltage_counts_per_volt,
-            ),
-            current_ma: scale_unsigned(
-                frame.current_rms,
-                1_000,
-                calibration.current_counts_per_amp,
-            ),
-            active_power_mw: scale_signed(
-                frame.active_power,
-                1_000,
-                calibration.power_counts_per_watt,
-            ),
-            frequency_millihz: (frame.frequency_period != 0).then(|| {
-                (1_000_000_000u64 / u64::from(frame.frequency_period)).min(u64::from(u32::MAX))
-                    as u32
-            }),
-            counter_energy_uwh: (u128::from(frame.energy_counter) * 1_000_000_000u128
-                / u128::from(calibration.energy_counts_per_kwh))
-            .min(u128::from(u64::MAX)) as u64,
-            status: frame.status,
+            voltage_mv: calibration.voltage_scale.apply(frame.voltage_rms),
+            current_ma: calibration.current_scale.apply(frame.current_rms),
+            fast_current_ma: calibration.current_scale.apply(frame.current_fast_rms),
+            active_power_mw: if frame.active_power < 0 {
+                -power
+            } else {
+                power
+            },
         }
+    }
+}
+
+/// Conversion of a 24-bit register to thousandths of its unit, as a
+/// multiplication and a shift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Scale {
+    multiplier: u32,
+}
+
+impl Scale {
+    const SHIFT: u32 = 24;
+
+    /// `None` for a zero divisor or a factor outside the fixed-point range.
+    const fn new(counts_per_unit: u32) -> Option<Self> {
+        if counts_per_unit == 0 {
+            return None;
+        }
+        let divisor = counts_per_unit as u64;
+        // Rounded up, so exact multiples convert exactly.
+        let multiplier = (1_000u64 << Self::SHIFT).div_ceil(divisor);
+        if multiplier > i32::MAX as u64 {
+            return None;
+        }
+        Some(Self {
+            multiplier: multiplier as u32,
+        })
+    }
+
+    const fn apply(self, register: u32) -> u32 {
+        let register = register & (COUNTER_MODULUS - 1);
+        ((register as u64 * self.multiplier as u64) >> Self::SHIFT) as u32
     }
 }
 
@@ -199,6 +245,11 @@ impl StreamParser {
         self.len
     }
 
+    /// Forget a partial frame.
+    pub const fn clear(&mut self) {
+        self.len = 0;
+    }
+
     fn resynchronize(&mut self) {
         let next_header = self.buffer[1..]
             .iter()
@@ -214,76 +265,46 @@ impl StreamParser {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CounterEvent {
-    First,
-    Advanced(u32),
-    Wrapped(u32),
-    Reset,
-}
-
+/// Lifetime energy from accepted counter steps ([`Link::energy_counts`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnergyTracker {
-    previous: Option<u32>,
+    seen_counts: u32,
     energy_counts_per_kwh: u32,
-    remainder: u128,
+    remainder: u64,
     total_uwh: u64,
 }
 
 impl EnergyTracker {
     pub const fn new(energy_counts_per_kwh: u32) -> Result<Self, ConfigError> {
         if energy_counts_per_kwh == 0 {
-            return Err(ConfigError::ZeroReference);
+            return Err(ConfigError::InvalidReference);
         }
         Ok(Self {
-            previous: None,
+            seen_counts: 0,
             energy_counts_per_kwh,
             remainder: 0,
             total_uwh: 0,
         })
     }
 
-    pub fn observe(&mut self, counter: u32) -> CounterEvent {
-        let counter = counter & (COUNTER_MODULUS - 1);
-        let Some(previous) = self.previous.replace(counter) else {
-            return CounterEvent::First;
-        };
-
-        if counter >= previous {
-            let delta = counter - previous;
-            self.add_counts(delta);
-            return CounterEvent::Advanced(delta);
-        }
-
-        if previous >= 0xF0_0000 && counter <= 0x0F_FFFF {
-            let delta = COUNTER_MODULUS - previous + counter;
-            self.add_counts(delta);
-            CounterEvent::Wrapped(delta)
-        } else {
-            CounterEvent::Reset
-        }
+    /// `counts` is a running total that may wrap.
+    pub fn observe(&mut self, counts: u32) {
+        let steps = counts.wrapping_sub(core::mem::replace(&mut self.seen_counts, counts));
+        // 32 bits of counts times 1e9 stay below 2^62.
+        let numerator = self.remainder + u64::from(steps) * 1_000_000_000;
+        let divisor = u64::from(self.energy_counts_per_kwh);
+        self.remainder = numerator % divisor;
+        self.total_uwh = self.total_uwh.saturating_add(numerator / divisor);
     }
 
     pub const fn total_uwh(&self) -> u64 {
         self.total_uwh
     }
 
-    /// Restore the durable lifetime total and re-baseline the hardware
-    /// counter on the next sample.
-    pub fn restore_total_uwh(&mut self, total_uwh: u64) {
-        self.previous = None;
+    /// Continue from the stored lifetime total.
+    pub const fn restore_total_uwh(&mut self, total_uwh: u64) {
         self.remainder = 0;
         self.total_uwh = total_uwh;
-    }
-
-    fn add_counts(&mut self, counts: u32) {
-        let numerator = self.remainder + u128::from(counts) * 1_000_000_000u128;
-        let divisor = u128::from(self.energy_counts_per_kwh);
-        let delta_uwh = numerator / divisor;
-        self.remainder = numerator % divisor;
-        self.total_uwh = self
-            .total_uwh
-            .saturating_add(delta_uwh.min(u128::from(u64::MAX)) as u64);
     }
 }
 
@@ -348,19 +369,24 @@ fn read_i24(bytes: &[u8]) -> i32 {
     }
 }
 
-fn scale_unsigned(value: u32, multiplier: u32, divisor: u32) -> u32 {
-    (u128::from(value) * u128::from(multiplier) / u128::from(divisor)).min(u128::from(u32::MAX))
-        as u32
-}
-
-fn scale_signed(value: i32, multiplier: i32, divisor: u32) -> i32 {
-    let scaled = i128::from(value) * i128::from(multiplier) / i128::from(divisor);
-    scaled.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The wire form of `frame`.
+    pub(crate) fn encode(address: u8, frame: RawFrame) -> [u8; FRAME_LEN] {
+        let mut bytes = [0u8; FRAME_LEN];
+        bytes[0] = PACKET_HEADER;
+        write_u24(&mut bytes[1..4], frame.current_rms);
+        write_u24(&mut bytes[4..7], frame.voltage_rms);
+        write_u24(&mut bytes[7..10], frame.current_fast_rms);
+        write_u24(&mut bytes[10..13], frame.active_power as u32);
+        write_u24(&mut bytes[13..16], frame.energy_counter);
+        bytes[16..18].copy_from_slice(&frame.frequency_period.to_le_bytes());
+        bytes[19] = frame.status;
+        bytes[22] = frame_checksum(address, &bytes[..22]);
+        bytes
+    }
 
     fn write_u24(bytes: &mut [u8], value: u32) {
         bytes[0] = value as u8;
@@ -369,17 +395,18 @@ mod tests {
     }
 
     fn sample_frame(address: u8) -> [u8; FRAME_LEN] {
-        let mut bytes = [0u8; FRAME_LEN];
-        bytes[0] = PACKET_HEADER;
-        write_u24(&mut bytes[1..4], 251_066);
-        write_u24(&mut bytes[4..7], 15_883 * 230);
-        write_u24(&mut bytes[7..10], 0);
-        write_u24(&mut bytes[10..13], 623 * 100);
-        write_u24(&mut bytes[13..16], 5_347);
-        bytes[16..18].copy_from_slice(&20_000u16.to_le_bytes());
-        bytes[19] = 0x42;
-        bytes[22] = frame_checksum(address, &bytes[..22]);
-        bytes
+        encode(
+            address,
+            RawFrame {
+                current_rms: 251_066,
+                voltage_rms: 15_883 * 230,
+                current_fast_rms: 0,
+                active_power: 623 * 100,
+                energy_counter: 5_347,
+                frequency_period: 20_000,
+                status: 0x02,
+            },
+        )
     }
 
     #[test]
@@ -389,9 +416,35 @@ mod tests {
         assert_eq!(reading.voltage_mv, 230_000);
         assert_eq!(reading.current_ma, 1_000);
         assert_eq!(reading.active_power_mw, 100_000);
-        assert_eq!(reading.frequency_millihz, Some(50_000));
-        assert_eq!(reading.counter_energy_uwh, 1_000_000_000);
-        assert_eq!(reading.status, 0x42);
+        assert_eq!(raw.frequency_millihz(), Some(50_000));
+        assert_eq!(raw.energy_counter, 5_347);
+        assert_eq!(raw.status, 0x02);
+    }
+
+    /// The multiply-shift conversion stays within one unit of the exact
+    /// quotient over the whole register range, and never below it.
+    #[test]
+    fn scaling_matches_the_exact_quotient() {
+        for counts in [623u32, 15_883, 251_066] {
+            let scale = Scale::new(counts).unwrap();
+            for register in (0..COUNTER_MODULUS)
+                .step_by(9_973)
+                .chain([COUNTER_MODULUS - 1])
+            {
+                let exact = (u64::from(register) * 1_000 / u64::from(counts)) as u32;
+                let scaled = scale.apply(register);
+                assert!(
+                    scaled == exact || scaled == exact + 1,
+                    "{register} / {counts}"
+                );
+            }
+        }
+        assert_eq!(Scale::new(0), None);
+        assert_eq!(Scale::new(1), None);
+        assert_eq!(
+            Calibration::new(1_000, 1_000, 1_000, 0),
+            Err(ConfigError::InvalidReference)
+        );
     }
 
     #[test]
@@ -432,30 +485,24 @@ mod tests {
     }
 
     #[test]
-    fn energy_tracker_distinguishes_wrap_from_reset() {
-        let mut tracker = EnergyTracker::new(5_347).unwrap();
-        assert_eq!(tracker.observe(0xFF_FFF0), CounterEvent::First);
-        assert_eq!(tracker.observe(0x00_0010), CounterEvent::Wrapped(32));
-        assert_eq!(
-            tracker.observe(0x10_0000),
-            CounterEvent::Advanced(0x0F_FFF0)
-        );
-        let total_before_reset = tracker.total_uwh();
-        assert_eq!(tracker.observe(100), CounterEvent::Reset);
-        assert_eq!(tracker.total_uwh(), total_before_reset);
-    }
-
-    #[test]
     fn energy_tracker_accumulates_and_restores_lifetime_energy() {
         let mut tracker = EnergyTracker::new(5_347).unwrap();
-        assert_eq!(tracker.observe(0), CounterEvent::First);
-        assert_eq!(tracker.observe(5_347), CounterEvent::Advanced(5_347));
+        tracker.observe(5_347);
         assert_eq!(tracker.total_uwh(), 1_000_000_000);
-
+        tracker.observe(5_347);
+        assert_eq!(tracker.total_uwh(), 1_000_000_000);
         tracker.restore_total_uwh(42_000_000);
-        assert_eq!(tracker.observe(123), CounterEvent::First);
-        assert_eq!(tracker.total_uwh(), 42_000_000);
-        assert_eq!(tracker.observe(5_470), CounterEvent::Advanced(5_347));
+        tracker.observe(2 * 5_347);
         assert_eq!(tracker.total_uwh(), 1_042_000_000);
+
+        // Fractions add up, and the running total may wrap.
+        let mut tracker = EnergyTracker::new(3).unwrap();
+        for counts in 1..=3 {
+            tracker.observe(counts);
+        }
+        assert_eq!(tracker.total_uwh(), 1_000_000_000);
+        tracker.seen_counts = u32::MAX;
+        tracker.observe(2);
+        assert_eq!(tracker.total_uwh(), 2_000_000_000);
     }
 }

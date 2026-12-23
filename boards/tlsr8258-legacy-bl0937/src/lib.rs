@@ -115,14 +115,24 @@ impl BoardResources {
         })
     }
 
+    /// Drive the relay off. Touches only GPIO registers, whose clock the reset
+    /// vector enables, so it can run before any other hardware setup.
+    #[cfg(target_arch = "tc32")]
+    pub fn hold_relay_off(&self) {
+        use tlsr8258_hal::gpio;
+
+        // The inactive level is latched before the output driver is enabled.
+        gpio::set_function_gpio(&self.relay);
+        gpio::write(&self.relay, false);
+        gpio::set_output_enable(&self.relay, true);
+    }
+
     /// Configure every output inactive. SEL starts low (current mode).
     #[cfg(target_arch = "tc32")]
     pub fn initialize_safe(&self) -> Result<(), tlsr8258_hal::gpio::GpioError> {
         use tlsr8258_hal::gpio;
 
-        gpio::set_function_gpio(&self.relay);
-        gpio::write(&self.relay, false);
-        gpio::set_output_enable(&self.relay, true);
+        self.hold_relay_off();
 
         for led in core::iter::once(&self.led).chain(self.aux_leds.iter()) {
             gpio::set_function_gpio(led);

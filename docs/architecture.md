@@ -1,7 +1,7 @@
 # Cross-platform plug architecture
 
-This branch moves the smart-plug lifecycle out of platform firmware and into a
-shared, statically composed application model.
+The smart-plug lifecycle lives in a shared, statically composed application
+model, not in platform firmware.
 
 The dependency direction is:
 
@@ -30,8 +30,9 @@ platform MAC/HAL
 
 - `zigbee-plug-profile` owns the reusable Smart Plug endpoint and its On/Off,
   Electrical Measurement, and Metering mapping.
-- `plug-core` and `plug-controller` own chip-independent settings, protection,
-  button/LED behavior, relay reconciliation, and persistent record formats.
+- `plug-core` owns the safety guard, limits, settings and the stored record.
+  `plug-controller` combines the guard with button, LED and watchdog policy in
+  one `ControlService`.
 - [`apps/plug-router`](../apps/plug-router/) owns the common router lifecycle
   described below. It knows only narrow capabilities (`LocalControl`,
   `MeterService`, `PlugClock`, and `NvStorage`), never GPIO registers or a
@@ -44,10 +45,10 @@ storage journals, application policy/profile selection, calibration, and role
 limits. A product may select a reusable shared profile without copying it.
 For example:
 
-- each TLSR8258 product crate selects one `FlashLayout`, one board, and opens
-  the child/application/security stores over that layout; the composition root
-  instantiates the shared `ZigbeePlug` profile, while product-specific
-  calibration/protection comes from the product when present;
+- each TLSR8258 product crate names one `FlashLayout`, one board, its
+  protection limits and, for BL0937, its calibration; the composition root
+  opens the shared journals over that layout and instantiates the shared
+  `ZigbeePlug` profile;
 - `plug-efr32-proof-product` owns the proof identity, always-on End Device
   policy, synthetic development meter, application/security journals, and
   `products/plug-efr32-proof/link/memory.x`.
@@ -91,7 +92,7 @@ Their only difference is the statically selected network frontend.
 ### `PlugRouterApp`
 
 `PlugRouterApp` wraps
-[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/14ba6df7309602cc31a08e97667c732d61b9580d/apps/router/src/app.rs).
+[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/ebafbd9d49efd7787b19ff6676e675f1df325971/apps/router/src/app.rs).
 It requires:
 
 - a `ParentMacDriver`;
@@ -99,19 +100,19 @@ It requires:
 - a `ChildTableStore`, normally through `PersistentChildren`.
 
 It therefore links child admission/serving and restores a durable child table
-before parent service begins. All six TLSR8258 products use this composition.
+before parent service begins. The TLSR8258 products use this composition.
 
 ### `AlwaysOnEndDevicePlugApp`
 
 `AlwaysOnEndDevicePlugApp` wraps
-[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/14ba6df7309602cc31a08e97667c732d61b9580d/apps/router/src/app.rs).
+[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/ebafbd9d49efd7787b19ff6676e675f1df325971/apps/router/src/app.rs).
 It needs only `MacDriver`, and its role is statically
 `zigbee_runtime::role::EndDevice`.
 
 This is a receiver-on-when-idle, mains-powered leaf. It joins and rejoins
 through a parent but neither routes nor admits children. The EFR32 proof uses
-it because `Efr32s2Mac` does not implement `ParentMacDriver`, avoiding the
-previous non-conformant Router claim. Its manifests also leave the
+it. The core now also has a parent MAC for this chip family
+(`Efr32s2RouterMac`), which the proof does not adopt. Its manifests leave the
 `zigbee-runtime/router` feature disabled, so route, parent, and child-table
 capacities are absent rather than merely unused. The product allocates no
 child journal.
@@ -120,53 +121,71 @@ child journal.
 
 The private core is the single implementation of:
 
-- application-state restore and startup relay reconciliation;
-- local button selection copied into the ZCL OnOff attribute, then
-  acknowledged back to the platform service;
-- unconditional protection veto after local and network commands;
-- startup relay interlock until the first safe electrical sample;
-- fail-closed meter-health latching for dropped/reset/stale input;
+- the restart policy: previous relay state, or a fault that keeps it off;
+- the exchange between the ZCL OnOff attribute and the relay, both ways. A
+  local change wins, and an On the guard refuses becomes Off;
+- `ControlService::store` before and after every network step: a changed relay
+  state, fault or setting, and the energy every 60 seconds;
 - the mandatory 100 ms On/Off tick;
-- one bounded, nonblocking meter service per application step;
-- electrical-sample delivery to the protection engine;
-- relay-change or 60-second application-state checkpoints;
+- cluster values from the newest meter sample;
 - network-status-to-LED mapping;
-- synchronous physical relay-off acknowledgement before local or
-  network-requested factory-reset persistence/network work;
-- deferred network reset commit so application Off is durable before security
-  state and the parent child journal are cleared;
-- interrupt-owned sticky relay inhibits for long-press and meter deadlines
-  while Zigbee futures are awaiting;
-- network-aware short-press handling: the main loop publishes the joined
-  state to the platform button service and resolves its commissioning
-  requests (see [Button and commissioning](#button-and-commissioning)).
+- relay off and that stored, before a local or network-requested factory
+  reset clears security state and the child journal.
+
+It does **not** decide about protection. That is `SafetyGuard`, reached only
+through `ControlService`.
 
 The finite `step()` sequence is intentionally observable and host-tested.
-Platform-specific Timer1/SysTick code only implements `LocalControl`; it does
-not own ZCL or network state.
+
+### Control interrupt
+
+`LocalControl` has one method: use the `ControlService` with the platform's
+control interrupt masked. The interrupt itself runs every 10 ms:
+
+```text
+meter link -> SafetyGuard readings
+          -> ControlService::tick: deadlines, button, LED
+          -> drive relay and LED
+          -> retained mark
+          -> ControlService::secure: withdraw from flash what is not true
+          -> feed the watchdog, if the main loop is alive
+```
+
+The host tests run the same `ControlService` against a simulated interrupt, so
+they cover what happens while the main loop is blocked. Platform code owns pins,
+timer and UART, and no policy.
+
+On TLSR8258 the interrupt must stay short: while it runs, an acknowledgement
+waits. It does not divide, and a complete meter frame costs a few multiplications
+once a second. It programs flash only when a trip, an overload or a changed
+relay must become durable. That takes a few milliseconds and can cost
+an acknowledgement; the sender then repeats its frame. Erasing a sector is left to the main
+loop.
+
+`ControlService` owns the plug state's flash partition, so the interrupt and
+the main loop cannot write it at the same time. Other partitions belong to the
+main loop. The HAL runs every flash command with interrupts masked; if the
+voltage guard is busy, the interrupt tries again 10 ms later.
 
 ## Platform compositions
 
 ### TLSR8258 parent plugs
 
-`firmware/tlsr8258-plug` selects exactly one of six product features. Its two
-family composition modules differ only in fitted meter construction:
+`firmware/tlsr8258-plug` selects exactly one product feature. Both products
+share one composition (`src/app.rs`) and the BL0942 on PB1/PB7.
 
-- BL0942 products construct PB1/PB7 UART metering;
-- BL0937 products construct the appropriate pulse-capture pins and product
-  calibration.
-
-Both build `ParentRouterApp + PersistentChildren + PlugRouterApp`. Timer0
-provides the application clock; Timer1 provides the independent 10 ms
-button/relay/LED and relative meter-watchdog service. The product owns
-identity, layout, and three stores.
+It builds `ParentRouterApp + PersistentChildren + PlugRouterApp`. Timer0
+provides the application clock, Timer1 the control interrupt, which starts
+before the network stores are opened. Every object that lives until reset (device, stores,
+application, root future) sits in static RAM the linker accounts for, not on
+the stack.
 
 ### EFR32MG21 BRD4181A relay proof
 
 `firmware/plug-efr32-proof` builds:
 
 ```text
-Efr32s2Mac
+Efr32s2SoftMac
   + ZigbeeDevice<_, EndDevice>
   + AlwaysOnEndDeviceApp
   + AlwaysOnEndDevicePlugApp
@@ -189,9 +208,11 @@ Both 512 KiB and 1 MiB layouts use the same protected low-flash boundaries:
 
 | Range | Owner | Purpose |
 |---|---|---|
-| `0x00000..0x70000` | Product firmware image | Image must end **strictly before** `0x70000` |
+| `0x00000..0x6C000` | Product firmware image | Image must end **strictly before** `0x6C000` |
+| `0x6C000..0x6E000` | Product persistence | Reserved for APS bindings, groups and application link keys |
+| `0x6E000..0x70000` | Product persistence | Reserved for the Green Power Proxy Table |
 | `0x70000..0x72000` | Product persistence | Two-sector durable child-table journal |
-| `0x72000..0x74000` | Product persistence | Two-sector application NV (`AppEndpoint1` plug state) |
+| `0x72000..0x74000` | Product persistence | Two-sector plug state (`StateLog`) |
 | `0x74000..0x76000` | Product persistence | Zigbee credentials and crash-safe frame-counter bounds |
 
 Geometry-specific protected regions are:
@@ -199,13 +220,20 @@ Geometry-specific protected regions are:
 | Geometry | Additional defined regions |
 |---|---|
 | 512 KiB | factory/read-only `0x76000..0x78000`; the remaining upper flash is not exposed by the current product storage API |
-| 1 MiB | disabled candidate region `0x96000..0xFC000`; factory/read-only `0xFE000..0x100000`; gaps are not writable product storage |
+| 1 MiB | stock records `0xD8000..0xFE000`, never written; factory/read-only `0xFE000..0x100000`; gaps are not writable product storage |
 
-The board creates one `OnboardFlash` token. The product consumes it once and
-receives disjoint child/application/security partition tokens. The linker
-scripts export all boundaries and reject an image at or above the child
-journal. The build helper independently checks the ELF, binary size, RAM/cache
-layout, and linked journal/router symbols.
+On 1 MiB parts the stock records are the Tuya network storage, the bootloader
+marker (`0xF7000`), the pin configuration (`0xF8000`), a per-device record
+(`0xF9000`) and factory credentials (`0xFB000`). Earlier revisions listed
+`0x96000..0xFC000` as a candidate for an energy journal; that range overlapped
+them and is gone.
+
+The board creates one `OnboardFlash` token. The composition root consumes it
+once and receives one single-use token per partition. The linker scripts export
+all boundaries and reject an image at or above the first journal. The build
+helper independently checks the ELF, binary size, RAM/cache/stack layout, and
+linked journal/router symbols. Every erase and program first checks the stack
+guard.
 
 ### EFR32MG21 proof
 
@@ -215,52 +243,40 @@ layout, and linked journal/router symbols.
 |---|---|
 | `0x00000000..0x00004000` | Reserved bootloader area |
 | `0x00004000..0x00078000` | Application image, 464 KiB |
-| `0x00078000..0x0007C000` | Application journal, two 8 KiB sectors |
+| `0x00078000..0x0007C000` | Plug state (`StateLog`), two 8 KiB sectors |
 | `0x0007C000..0x00080000` | Security journal, two 8 KiB sectors |
 | `0x20000000..0x20010000` | 64 KiB SRAM |
 
 There is no child partition because this product is statically an End Device.
 The board's one flash-controller token is split into two type-distinguished,
-bounds-checked views. The application journal uses 64-byte commit-last
-records; host tests cover interrupted append, interrupted rollover, CRC
-fallback, and tombstones. Generation wrap fails closed with `NvError::Full`.
+bounds-checked views. The plug state uses the same `StateLog` as the TLSR8258
+products.
 The security journal is the shared EFR32 two-sector journal from the core
 branch.
 
 ## Button and commissioning
 
-The platform button service runs every 10 ms in interrupt context (TLSR8258
-Timer1, EFR32MG21 SysTick). It debounces with
-`zigbee_plug_controller::ButtonGesture` and classifies each completed gesture
-with the pure, host-tested `zigbee_plug_controller::button_action`:
+The control interrupt debounces the button and maps each completed gesture with
+the pure, host-tested `zigbee_plug_controller::button_action`:
 
-| Gesture | Safety trip latched | Joined | Action |
-|---|---|---|---|
-| hold for 4 s | any | any | `FactoryReset` |
-| short press | yes | any | `ClearTrip` |
-| short press | no | yes | `ToggleRelay` |
-| short press | no | no | `RequestCommissioning` |
+| Gesture | Fault latched | Action |
+|---|---|---|
+| hold for 4 s | any | `FactoryReset` |
+| short press | yes | `ClearTrip` |
+| short press | no | `ToggleRelay` |
 
-The interrupt never touches Zigbee state. `RequestCommissioning` latches a
-flag and starts the searching blink; `PlugCore::step` drains it and calls the
-frontend's `request_commissioning()`. The joined state that the interrupt
-reads is published by the main loop through
-`LocalControl::set_network_joined` after initialization and after every
-network step, so it can be stale for at most one step. If the node joined in
-that window the router refuses the request and `PlugCore` toggles the relay
-through ZCL instead, so a press is never lost. A request latched while a
-factory reset is pending stays queued and is serviced on the step after the
-reset, so a press made just after a coordinator Leave still starts pairing.
+The button always switches the load, whether the plug is paired, unpaired, or
+still searching. The interrupt never touches Zigbee state: `FactoryReset` opens
+the relay, holds it open, and leaves a request that `PlugCore::step` takes.
 
-Commissioning follows the shared router frontend at zigbee-rs `14ba6df`:
+Commissioning follows the shared router frontend:
 
 - first power-up of a never-commissioned plug steers without a press, the
   common smart-plug pairing flow;
 - a coordinator Leave/Remove or a network-requested reset makes the plug
-  factory-new and waits for an explicit request. While waiting, `PlugCore`
-  shows `NetworkStatus::Offline` (LED dark) instead of the router's generic
-  "starting" status, so a removed plug stays visibly idle and off the air
-  until a short press;
+  factory-new. It then waits for the 4 s hold and shows
+  `NetworkStatus::Offline` (LED dark) instead of the router's generic
+  "starting" status, so a removed plug stays visibly idle and off the air;
 - the 4 s hold uses the core's urgent reset-and-recommission path and steers
   immediately, matching the core nRF52840 router reference. The core exposes
   no reset-then-wait operation, and a user holding the button intends to
@@ -273,8 +289,7 @@ retry:
 
 1. set the ZCL/local desired state to Off and synchronously acknowledge the
    physical relay is Off;
-2. durably checkpoint relay Off and current accumulated energy in application
-   NV;
+2. store relay Off, the default start-up setting and the energy;
 3. reset the security state to a credential-free record while preserving the
    global and Trust Center outgoing-counter upper bounds;
 4. on `PlugRouterApp`, durably replace the child table with an empty snapshot;
@@ -282,10 +297,11 @@ retry:
 5. schedule immediate recommissioning;
 6. enter fresh steering only on a subsequent application step.
 
-If the application checkpoint fails, security reset, child clear, and steering
+If that store fails, security reset, child clear, and steering
 do not start. If security or child persistence fails, steering is not entered.
-Both firmware roots treat the returned error as a terminal fault and force the
-relay output inactive.
+Both firmware roots treat the returned error as fatal and force the relay output
+inactive. The TLSR8258 plugs then restart with the relay open; see
+[`safety.md`](safety.md#watchdog).
 
 The erase rules follow from that ordering:
 
@@ -302,6 +318,7 @@ The erase rules follow from that ordering:
 ## Fail-safe output behavior
 
 Every board configures the relay inactive before enabling its output driver.
+On TLSR8258 this is the first action of the firmware, before clock setup.
 For BRD4181A, the HAL clears the PC3 latch before changing the pin to
 push-pull. For TLSR8258 boards, the board writes the relay's inactive level
 before setting output-enable.
@@ -316,13 +333,9 @@ These are source, host-test, and build properties. Actual pin waveforms,
 brownout/reset behavior, relay hardware, and mains safety still require HIL
 and electrical validation.
 
-## Experiment-branch dependency
+## Core revision
 
-The manifests currently consume the adjacent
-[`14ba6df`](https://github.com/faronov/zigbee-rs/tree/14ba6df7309602cc31a08e97667c732d61b9580d)
-checkout by relative path. They are not pinned to the older published commit
-described by previous documentation.
-
-The public zigbee-rs GitHub Pages book is deployed from the core repository's
-main/deploy path. Branch source links above are authoritative for this
-migration until that branch is merged and Pages is deployed.
+Every manifest pins the same immutable core commit,
+[`ebafbd9`](https://github.com/faronov/zigbee-rs/tree/ebafbd9d49efd7787b19ff6676e675f1df325971).
+The build helper also takes the static stack tool from that checkout, so the
+gate always matches the pinned core.

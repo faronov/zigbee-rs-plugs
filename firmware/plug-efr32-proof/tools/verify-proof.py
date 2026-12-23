@@ -16,6 +16,8 @@ SECURITY_NV_START = 0x0007_C000
 SECURITY_NV_END = 0x0008_0000
 RAM_START = 0x2000_0000
 RAM_END = 0x2001_0000
+# External interrupts of the EFR32MG21 (GSDK `IRQn_Type`).
+IRQ_COUNT = 61
 
 
 def fail(message: str) -> "NoReturn":
@@ -84,7 +86,7 @@ def source_checks(root: pathlib.Path) -> None:
     ).read_text()
 
     for required in (
-        "Efr32s2Mac",
+        "Efr32s2SoftMac",
         "AlwaysOnEndDeviceApp",
         "AlwaysOnEndDevicePlugApp",
         "DeviceType::EndDevice",
@@ -175,14 +177,12 @@ def main() -> None:
     for marker in ("EFR32_ALWAYS_ON_END_DEVICE", "EFR32S2_MAC_SOFTWARE_AES_KAT"):
         if marker not in values:
             fail(f"missing retained marker {marker}")
-    if sizes.get("__INTERRUPTS") != 51 * 4:
-        fail(f"interrupt table is {sizes.get('__INTERRUPTS')} bytes, expected 204")
+    if sizes.get("__INTERRUPTS") != IRQ_COUNT * 4:
+        fail(f"interrupt table is {sizes.get('__INTERRUPTS')} bytes, expected {IRQ_COUNT * 4}")
     if values.get("__INTERRUPTS") != FLASH_START + 64:
         fail("peripheral vectors do not immediately follow the 16 core vectors")
-    if "FRC_PRI" not in values or values.get("FRC_PRI") == values.get("DefaultHandler"):
-        fail("FRC_PRI does not resolve to the Efr32s2Mac handler")
     for required in (
-        "zigbee_mac::efr32s2::Efr32s2Mac",
+        "zigbee_mac::efr32s2::Efr32s2RadioPhy",
         "zigbee_runtime::role::EndDevice",
         "zigbee_crypto::SoftwareAes128",
         "aes::soft",

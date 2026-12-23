@@ -63,11 +63,17 @@ jobs:
       - name: Test parent-router application mode
         run: cargo test -p plug-router-app --features router --locked
 
+      - name: Test Green Power Proxy application mode
+        run: cargo test -p plug-router-app --features green-power --test green_power --locked
+
       - name: Clippy workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Clippy parent-router application mode
         run: cargo clippy -p plug-router-app --all-targets --features router --locked -- -D warnings
+
+      - name: Clippy Green Power Proxy application mode
+        run: cargo clippy -p plug-router-app --all-targets --features green-power --locked -- -D warnings
 
       - name: Document workspace
         run: cargo doc --workspace --no-deps --locked

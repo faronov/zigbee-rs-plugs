@@ -38,7 +38,8 @@ impl<L> PlugStatus<L> {
 
 impl<L: LocalControl> StatusSink for PlugStatus<L> {
     fn set(&mut self, status: RouterStatus) {
-        self.local
-            .set_network_status(network_status_for_router(status));
+        self.local.with_control(|control, _| {
+            control.set_network_status(network_status_for_router(status));
+        });
     }
 }

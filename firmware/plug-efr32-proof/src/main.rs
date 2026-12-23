@@ -1,7 +1,7 @@
 //! BRD4181A/EFR32MG21 always-on End Device smart-plug portability proof.
 //!
 //! Shared OnOff, local control, reset ordering, reporting, synthetic meter,
-//! protection, LED policy, and checkpoint behavior live in the reusable plug
+//! protection, LED policy, and stored state live in the reusable plug
 //! crates. This file only assembles fixed EFR32 resources and capabilities.
 //!
 //! This image has not validated mains switching, metering, radio operation,
@@ -12,26 +12,21 @@
 
 mod platform;
 mod time_driver;
-mod vectors;
 
 use efr32mg21_brd4181a_plug::{BoardResources, storage::StorageToken};
 use embassy_executor::Spawner;
 use plug_efr32_proof::{
     meter::DevelopmentFixedMeter,
     profile::PlugProfile,
-    storage::{ApplicationStore, FlashStorageCell, SecurityStore},
+    storage::{ApplicationFlash, FlashStorageCell, SecurityStore},
 };
 use plug_router_app::{AlwaysOnEndDevicePlugApp, PlugStatus};
 use router_app::{AlwaysOnEndDeviceApp, NoDiagnostics, RouterParts};
 use static_cell::StaticCell;
-use zigbee_mac::{
-    MacDriver,
-    efr32s2::Efr32s2Mac,
-    pib::{PibAttribute, PibValue},
-};
+use zigbee_mac::efr32s2::{Efr32s2RadioPhy, Efr32s2SoftMac};
 use zigbee_nwk::DeviceType;
-use zigbee_plug_controller::PlugController;
-use zigbee_plug_core::{PlugSettings, ProtectionConfig};
+use zigbee_plug_controller::ControlService;
+use zigbee_plug_core::{ProtectionConfig, StartupCause};
 use zigbee_runtime::{
     ZigbeeDevice, node::ZigbeeNode, power::PowerMode, profile::ApplicationProfile, role::EndDevice,
 };
@@ -39,12 +34,12 @@ use zigbee_types::ChannelMask;
 use zigbee_zcl::clusters::basic::PowerSource;
 
 #[allow(unused_imports)]
-use vectors::__INTERRUPTS;
+use efr32s2_hal::vectors::__INTERRUPTS;
 
-type ProofDevice = ZigbeeDevice<Efr32s2Mac, EndDevice>;
+type ProofDevice = ZigbeeDevice<Efr32s2SoftMac, EndDevice>;
 type ProofEndDevice = AlwaysOnEndDeviceApp<
     'static,
-    Efr32s2Mac,
+    Efr32s2SoftMac,
     SecurityStore,
     PlugProfile,
     PlugStatus<platform::EfrLocalControl>,
@@ -53,13 +48,12 @@ type ProofEndDevice = AlwaysOnEndDeviceApp<
 >;
 type SharedPlugApp = AlwaysOnEndDevicePlugApp<
     'static,
-    Efr32s2Mac,
+    Efr32s2SoftMac,
     SecurityStore,
     platform::EfrLocalControl,
     platform::EfrSupervisor,
     NoDiagnostics,
     DevelopmentFixedMeter,
-    ApplicationStore,
     platform::EfrPlugClock,
 >;
 
@@ -89,9 +83,8 @@ fn retain_proof_markers() {
     core::hint::black_box(&EFR32S2_MAC_SOFTWARE_AES_KAT);
 }
 
-fn open_storage(token: StorageToken) -> (ApplicationStore, &'static mut SecurityStore) {
-    let (application, security) = plug_efr32_proof::storage::open_storage(token, &FLASH_CELL)
-        .unwrap_or_else(|_| platform::reset());
+fn open_storage(token: StorageToken) -> (ApplicationFlash, &'static mut SecurityStore) {
+    let (application, security) = plug_efr32_proof::storage::open_storage(token, &FLASH_CELL);
     (application, SECURITY.init(security))
 }
 
@@ -105,6 +98,7 @@ async fn main(_spawner: Spawner) {
         button,
         relay,
         storage,
+        radio,
     } = BoardResources::take().unwrap_or_else(|| platform::reset());
 
     efr32mg21_brd4181a_plug::init_clocks(clocks).unwrap_or_else(|_| platform::reset());
@@ -121,9 +115,12 @@ async fn main(_spawner: Spawner) {
     log::warn!("meter is synthetic fixed zero-load development data");
     log::warn!("radio, entropy, AES hardware, sleep, and hardware operation are unvalidated");
 
-    let (application_store, security_store) = open_storage(storage);
+    let (application_flash, security_store) = open_storage(storage);
 
-    let mut mac = Efr32s2Mac::new();
+    let Ok(phy) = Efr32s2RadioPhy::new(radio) else {
+        platform::reset()
+    };
+    let mut mac: Efr32s2SoftMac = phy.into_soft_mac().unwrap_or_else(|_| platform::reset());
     if !plug_efr32_proof::crypto::aes_startup_known_answer_test(&mut mac) {
         platform::reset();
     }
@@ -132,16 +129,10 @@ async fn main(_spawner: Spawner) {
         plug_efr32_proof::crypto::AES_IMPLEMENTATION
     );
 
-    cortex_m::peripheral::NVIC::unpend(vectors::Interrupt::FrcPri);
-    // SAFETY: Efr32s2Mac is the sole owner of FRC_PRI in this composition.
-    unsafe { cortex_m::peripheral::NVIC::unmask(vectors::Interrupt::FrcPri) };
-
-    let ieee_address = match mac.mlme_get(PibAttribute::MacExtendedAddress).await {
-        Ok(PibValue::ExtendedAddress(address)) if address != [0; 8] && address != [0xFF; 8] => {
-            address
-        }
-        _ => platform::reset(),
-    };
+    let ieee_address = mac.pib().extended_address();
+    if ieee_address == [0; 8] || ieee_address == [0xFF; 8] {
+        platform::reset();
+    }
 
     let profile = PROFILE.init(plug_efr32_proof::profile::plug_profile());
     let device: &'static mut ProofDevice = ZigbeeDevice::builder(mac)
@@ -182,28 +173,21 @@ async fn main(_spawner: Spawner) {
     )
     .unwrap_or_else(|_| platform::reset());
 
-    let controller = PlugController::new(
-        PlugSettings::default(),
-        ProtectionConfig::default(),
-        plug_efr32_proof::policy::BUTTON_DEBOUNCE_MS,
-    );
-    let app = AlwaysOnEndDevicePlugApp::new(
-        end_device,
-        controller,
-        DevelopmentFixedMeter::new(),
-        application_store,
-        platform::EfrPlugClock,
+    let now_ms = embassy_time::Instant::now().as_millis() as u32;
+    // The proof has no watchdog, so every start is a plain one.
+    let service = ControlService::start(
+        ProtectionConfig::DEFAULT,
+        application_flash,
+        StartupCause::PowerOn,
+        now_ms,
     )
     .unwrap_or_else(|_| platform::reset());
-    let app = APP.init(app);
-
-    platform::init_local_control(
-        relay,
-        led.into_led(),
-        button.into_button(),
-        app.startup_outputs().relay_on,
-        embassy_time::Instant::now().as_millis() as u32,
-    );
+    platform::init_local_control(relay, led.into_led(), button.into_button(), service, now_ms);
+    let app = APP.init(AlwaysOnEndDevicePlugApp::new(
+        end_device,
+        DevelopmentFixedMeter::new(),
+        platform::EfrPlugClock,
+    ));
 
     if app.initialize().await.is_err() {
         platform::enter_fault();

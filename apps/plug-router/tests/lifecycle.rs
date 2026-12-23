@@ -1,14 +1,17 @@
+#[path = "../../../plug-controller/tests/common/mod.rs"]
+mod common;
+
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use common::{Flash, GOOD, Nor, OVERLOAD, PowerCut};
+use embedded_storage::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
 use plug_router_app::{
-    APP_STATE_CHECKPOINT_INTERVAL_MS, AlwaysOnEndDevicePlugApp, AppStateCheckpoint,
-    CheckpointOutcome, CommissioningRequestOutcome, LocalControl, LocalRelaySelection, MeterFault,
-    MeterHealthPolicy, MeterSafetyState, MeterService, MeterServiceOutcome, PlugClock,
-    PlugRouterApp, PlugRouterError, PlugStatus, RelayCommand, network_status_for_router,
+    AlwaysOnEndDevicePlugApp, LocalControl, MeterService, PlugClock, PlugRouterApp,
+    PlugRouterError, PlugStatus, network_status_for_router,
 };
 use router_app::{
     AlwaysOnEndDeviceApp, DiagnosticEvent, Diagnostics, NoDiagnostics, NoSupervisor, NodeArchetype,
@@ -23,16 +26,18 @@ use zigbee_nwk::DeviceType;
 use zigbee_nwk::frames::{NwkFrameControl, NwkFrameType, NwkHeader};
 use zigbee_nwk::security::{NwkSecurity, NwkSecurityHeader};
 use zigbee_plug_controller::{
-    ButtonGesture, ButtonGestureEvent, NetworkStatus, PlugController, status_led_on,
+    ControlService, MainLoopState, NetworkStatus, Outputs, PlugState, StartUp, StateLog,
+    StorageError, StoredRelay,
 };
-use zigbee_plug_core::{ElectricalSample, PlugSettings, PlugStateRecord, ProtectionConfig};
+use zigbee_plug_core::{
+    ElectricalSample, Fault, ProtectionConfig, Reading, RetainedMark, StartupCause,
+};
 use zigbee_plug_profile::ZigbeePlug;
 use zigbee_runtime::child_store::{
     ChildStoreError, ChildTableStore, PersistentChild, PersistentChildTable, RamChildTableStore,
 };
 use zigbee_runtime::event_loop::StackEvent;
 use zigbee_runtime::node::ZigbeeNode;
-use zigbee_runtime::nv_storage::{NvError, NvItemId, NvStorage, RamNvStorage};
 use zigbee_runtime::power::PowerMode;
 use zigbee_runtime::profile::{ApplicationProfile, DeviceProfile, SmartPlugReporting};
 use zigbee_runtime::role::{EndDevice, Router};
@@ -133,137 +138,232 @@ fn security_store() -> RamSecurityStateStore {
     store
 }
 
-#[derive(Debug, Default)]
-struct LocalState {
-    statuses: Vec<NetworkStatus>,
-    commands: Vec<RelayCommand>,
-    pending: Option<LocalRelaySelection>,
-    acknowledgements: Vec<u32>,
-    clear_trip: bool,
-    factory_reset: bool,
-    commissioning_request: bool,
-    joined: Option<bool>,
+type Order = Rc<RefCell<Vec<&'static str>>>;
+
+/// Flash of the plug state. Its writes show up in the order of events.
+#[derive(Clone)]
+struct StateFlash {
+    flash: Flash,
+    order: Order,
+}
+
+impl ErrorType for StateFlash {
+    type Error = PowerCut;
+}
+
+impl ReadNorFlash for StateFlash {
+    const READ_SIZE: usize = Flash::READ_SIZE;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), PowerCut> {
+        self.flash.read(offset, bytes)
+    }
+
+    fn capacity(&self) -> usize {
+        self.flash.capacity()
+    }
+}
+
+impl NorFlash for StateFlash {
+    const WRITE_SIZE: usize = Flash::WRITE_SIZE;
+    const ERASE_SIZE: usize = Flash::ERASE_SIZE;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), PowerCut> {
+        self.flash.erase(from, to)
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), PowerCut> {
+        self.flash.write(offset, bytes)?;
+        // A whole record; anything shorter only withdraws.
+        self.order.borrow_mut().push(if bytes.len() > 4 {
+            "stored"
+        } else {
+            "withdrawn"
+        });
+        Ok(())
+    }
+}
+
+/// The control interrupt, its hardware, and the clock.
+struct World {
+    control: ControlService<StateFlash>,
+    now_ms: u32,
+    reading: Option<Reading>,
+    pressed: bool,
+    outputs: Outputs,
     diagnostics: Vec<DiagnosticEvent>,
-    meter_timeout: Option<MeterFault>,
-    armed_meter_timeout: Option<(u32, MeterFault)>,
-    order: Vec<&'static str>,
 }
 
 #[derive(Clone)]
-struct TestLocal(Rc<RefCell<LocalState>>);
+struct Shared {
+    world: Rc<RefCell<World>>,
+    flash: Flash,
+    order: Order,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self::start(Nor::new(), StartupCause::PowerOn)
+    }
+
+    fn start(nor: Nor, cause: StartupCause) -> Self {
+        let flash = Flash::new(nor);
+        let order = Order::default();
+        let state = StateFlash {
+            flash: flash.clone(),
+            order: order.clone(),
+        };
+        let control = ControlService::start(ProtectionConfig::DEFAULT, state, cause, 0).unwrap();
+        let world = World {
+            control,
+            now_ms: 0,
+            reading: Some(GOOD),
+            pressed: false,
+            outputs: Outputs {
+                relay_on: false,
+                led_on: false,
+                feed_watchdog: true,
+                clean: false,
+            },
+            diagnostics: Vec::new(),
+        };
+        Self {
+            world: Rc::new(RefCell::new(world)),
+            flash,
+            order,
+        }
+    }
+
+    /// The next life, after a power cut now.
+    fn power_cycle(&self) -> Self {
+        Self::start(self.flash.content(), StartupCause::PowerOn)
+    }
+
+    /// The next life, after a watchdog reset now.
+    fn watchdog_reset(&self) -> Self {
+        let mark = RetainedMark::of(self.world.borrow().outputs.clean);
+        Self::start(
+            self.flash.content(),
+            RetainedMark::startup_cause(true, mark),
+        )
+    }
+
+    /// What a restart would find.
+    fn stored(&self) -> PlugState {
+        *StateLog::open(Flash::new(self.flash.content()))
+            .unwrap()
+            .state()
+    }
+
+    /// Let the interrupt run while the main loop does not.
+    fn run(&self, duration_ms: u32) {
+        let world = &mut *self.world.borrow_mut();
+        for _ in 0..duration_ms / 10 {
+            world.now_ms += 10;
+            if world.now_ms.is_multiple_of(1_000)
+                && let Some(reading) = world.reading
+            {
+                world.control.guard_mut().on_reading(world.now_ms, reading);
+            }
+            world.outputs = world.control.tick(world.now_ms, world.pressed);
+            world.control.secure(world.now_ms);
+        }
+    }
+
+    fn press(&self, duration_ms: u32) {
+        self.world.borrow_mut().pressed = true;
+        self.run(duration_ms);
+        self.world.borrow_mut().pressed = false;
+        self.run(100);
+    }
+
+    fn set_reading(&self, reading: Option<Reading>) {
+        self.world.borrow_mut().reading = reading;
+    }
+
+    fn relay_on(&self) -> bool {
+        self.world.borrow().outputs.relay_on
+    }
+
+    fn fault(&self) -> Option<Fault> {
+        self.world.borrow().control.guard().fault()
+    }
+
+    fn led_blinks(&self) -> bool {
+        let first = self.world.borrow().outputs.led_on;
+        (0..100).any(|_| {
+            self.run(10);
+            self.world.borrow().outputs.led_on != first
+        })
+    }
+
+    fn clear_order(&self) {
+        self.order.borrow_mut().clear();
+    }
+
+    fn log(&self, event: &'static str) {
+        self.order.borrow_mut().push(event);
+    }
+
+    /// Position of the first `event`; panics if it never happened.
+    fn position(&self, event: &str) -> usize {
+        let order = self.order.borrow();
+        order
+            .iter()
+            .position(|entry| *entry == event)
+            .unwrap_or_else(|| panic!("no {event} in {order:?}"))
+    }
+
+    fn happened(&self, event: &str) -> bool {
+        self.order.borrow().contains(&event)
+    }
+
+    fn steering_attempts(&self) -> usize {
+        self.world
+            .borrow()
+            .diagnostics
+            .iter()
+            .filter(|event| matches!(event, DiagnosticEvent::CommissioningAttempt { .. }))
+            .count()
+    }
+}
+
+impl LocalControl for Shared {
+    type Flash = StateFlash;
+
+    fn with_control<R>(&mut self, f: impl FnOnce(&mut ControlService<StateFlash>, u32) -> R) -> R {
+        let world = &mut *self.world.borrow_mut();
+        let result = f(&mut world.control, world.now_ms);
+        if world.outputs.relay_on && !world.control.guard().relay_on() {
+            world.outputs.relay_on = false;
+            self.log("relay-off");
+        }
+        world.control.secure(world.now_ms);
+        result
+    }
+}
+
+impl PlugClock for Shared {
+    fn now_ms(&mut self) -> u32 {
+        self.world.borrow().now_ms
+    }
+}
 
 /// Captures the shared router's own lifecycle diagnostics so tests observe
 /// commissioning decisions instead of inferring them from store traffic.
-struct TestDiagnostics(Rc<RefCell<LocalState>>);
-
-impl Diagnostics for TestDiagnostics {
+impl Diagnostics for Shared {
     fn record(&mut self, event: DiagnosticEvent) {
-        self.0.borrow_mut().diagnostics.push(event);
+        self.world.borrow_mut().diagnostics.push(event);
     }
 }
 
-impl LocalControl for TestLocal {
-    fn set_network_status(&mut self, status: NetworkStatus) {
-        self.0.borrow_mut().statuses.push(status);
-    }
-
-    fn take_local_selection(&mut self, last_sequence: &mut u32) -> Option<LocalRelaySelection> {
-        let pending = self.0.borrow_mut().pending.take()?;
-        if pending.sequence == *last_sequence {
-            return None;
-        }
-        *last_sequence = pending.sequence;
-        Some(pending)
-    }
-
-    fn acknowledge_local_selection(&mut self, sequence: u32) {
-        let mut state = self.0.borrow_mut();
-        state.acknowledgements.push(sequence);
-        state.order.push("selection-ack");
-    }
-
-    fn take_clear_trip_requested(&mut self) -> bool {
-        let mut state = self.0.borrow_mut();
-        core::mem::take(&mut state.clear_trip)
-    }
-
-    fn take_factory_reset_requested(&mut self) -> bool {
-        let mut state = self.0.borrow_mut();
-        core::mem::take(&mut state.factory_reset)
-    }
-
-    fn set_network_joined(&mut self, joined: bool) {
-        self.0.borrow_mut().joined = Some(joined);
-    }
-
-    fn take_commissioning_requested(&mut self) -> bool {
-        let mut state = self.0.borrow_mut();
-        core::mem::take(&mut state.commissioning_request)
-    }
-
-    fn take_meter_timeout(&mut self) -> Option<MeterFault> {
-        self.0.borrow_mut().meter_timeout.take()
-    }
-
-    fn arm_meter_timeout(&mut self, timeout_ms: u32, fault: MeterFault) {
-        self.0.borrow_mut().armed_meter_timeout = Some((timeout_ms, fault));
-    }
-
-    fn disarm_meter_timeout(&mut self) {
-        self.0.borrow_mut().armed_meter_timeout = None;
-    }
-
-    fn release_meter_timeout_inhibit(&mut self) {
-        self.0.borrow_mut().order.push("meter-inhibit-release");
-    }
-
-    fn release_factory_reset_inhibit(&mut self) {
-        self.0.borrow_mut().order.push("reset-inhibit-release");
-    }
-
-    fn apply_relay(&mut self, command: RelayCommand) {
-        let mut state = self.0.borrow_mut();
-        state.commands.push(command);
-        if !command.relay_on {
-            state.order.push("relay-off");
-        } else {
-            state.order.push("relay-on");
-        }
-    }
-
-    fn force_relay_off_sync(&mut self) {
-        self.0.borrow_mut().order.push("relay-off-sync");
-    }
-}
-
-#[derive(Clone)]
-struct TestClock(Rc<Cell<u32>>);
-
-impl PlugClock for TestClock {
-    fn now_ms(&mut self) -> u32 {
-        self.0.get()
-    }
-}
-
+#[derive(Default)]
 struct TestMeter {
-    outcomes: VecDeque<MeterServiceOutcome>,
+    samples: VecDeque<ElectricalSample>,
     total_energy_uwh: u64,
-    restored_energy_uwh: u64,
-}
-
-impl TestMeter {
-    fn new(outcomes: impl IntoIterator<Item = MeterServiceOutcome>) -> Self {
-        Self {
-            outcomes: outcomes.into_iter().collect(),
-            total_energy_uwh: 0,
-            restored_energy_uwh: 0,
-        }
-    }
 }
 
 impl MeterService for TestMeter {
     fn restore_energy_uwh(&mut self, total_uwh: u64) {
-        self.restored_energy_uwh = total_uwh;
         self.total_energy_uwh = total_uwh;
     }
 
@@ -271,24 +371,9 @@ impl MeterService for TestMeter {
         self.total_energy_uwh
     }
 
-    fn service(&mut self, _now_ms: u32) -> MeterServiceOutcome {
-        let outcome = self
-            .outcomes
-            .pop_front()
-            .unwrap_or(MeterServiceOutcome::Idle);
-        if let MeterServiceOutcome::Sample(sample) = outcome {
-            self.total_energy_uwh = sample.total_energy_uwh;
-        }
-        outcome
+    fn take_sample(&mut self) -> Option<ElectricalSample> {
+        self.samples.pop_front()
     }
-}
-
-struct TestNv {
-    inner: RamNvStorage,
-    writes: u32,
-    read_error: Option<NvError>,
-    write_error: Option<NvError>,
-    order: Rc<RefCell<LocalState>>,
 }
 
 /// Records security-state load/reset ordering while delegating durable
@@ -296,18 +381,18 @@ struct TestNv {
 struct OrderedPlugSecurityStore {
     inner: RamSecurityStateStore,
     reset_written: bool,
-    order: Rc<RefCell<LocalState>>,
+    order: Shared,
 }
 
 struct RecordingChildStore {
     table: Option<PersistentChildTable>,
     loads: u32,
     stores: u32,
-    order: Rc<RefCell<LocalState>>,
+    order: Shared,
 }
 
 impl RecordingChildStore {
-    fn empty(order: Rc<RefCell<LocalState>>) -> Self {
+    fn empty(order: Shared) -> Self {
         Self {
             table: None,
             loads: 0,
@@ -316,7 +401,7 @@ impl RecordingChildStore {
         }
     }
 
-    fn with_table(order: Rc<RefCell<LocalState>>, table: PersistentChildTable) -> Self {
+    fn with_table(order: Shared, table: PersistentChildTable) -> Self {
         Self {
             table: Some(table),
             ..Self::empty(order)
@@ -327,14 +412,14 @@ impl RecordingChildStore {
 impl ChildTableStore for RecordingChildStore {
     fn load(&mut self) -> Result<Option<PersistentChildTable>, ChildStoreError> {
         self.loads = self.loads.wrapping_add(1);
-        self.order.borrow_mut().order.push("child-load");
+        self.order.log("child-load");
         Ok(self.table.clone())
     }
 
     fn store(&mut self, table: &PersistentChildTable) -> Result<(), ChildStoreError> {
         table.validate()?;
         self.stores = self.stores.wrapping_add(1);
-        self.order.borrow_mut().order.push(if table.is_empty() {
+        self.order.log(if table.is_empty() {
             "child-clear"
         } else {
             "child-save"
@@ -345,7 +430,7 @@ impl ChildTableStore for RecordingChildStore {
 }
 
 impl OrderedPlugSecurityStore {
-    fn new(order: Rc<RefCell<LocalState>>) -> Self {
+    fn new(order: Shared) -> Self {
         Self {
             inner: RamSecurityStateStore::new(),
             reset_written: false,
@@ -353,7 +438,7 @@ impl OrderedPlugSecurityStore {
         }
     }
 
-    fn commissioned(order: Rc<RefCell<LocalState>>) -> Self {
+    fn commissioned(order: Shared) -> Self {
         let mut store = Self::new(order);
         store.inner.store(&commissioned_state()).unwrap();
         store
@@ -362,7 +447,7 @@ impl OrderedPlugSecurityStore {
 
 impl SecurityStateStore for OrderedPlugSecurityStore {
     fn load(&mut self) -> Result<Option<PersistentSecurityState>, SecurityStoreError> {
-        self.order.borrow_mut().order.push(if self.reset_written {
+        self.order.log(if self.reset_written {
             "steering"
         } else {
             "security-load"
@@ -373,7 +458,7 @@ impl SecurityStateStore for OrderedPlugSecurityStore {
     fn store(&mut self, state: &PersistentSecurityState) -> Result<(), SecurityStoreError> {
         self.inner.store(state)?;
         if !state.commissioned {
-            self.order.borrow_mut().order.push("security-reset");
+            self.order.log("security-reset");
             self.reset_written = true;
         }
         Ok(())
@@ -401,92 +486,6 @@ impl SecurityStateStore for OrderedPlugSecurityStore {
     }
 }
 
-impl TestNv {
-    fn new(order: Rc<RefCell<LocalState>>) -> Self {
-        Self {
-            inner: RamNvStorage::new(),
-            writes: 0,
-            read_error: None,
-            write_error: None,
-            order,
-        }
-    }
-
-    fn with_read_error(order: Rc<RefCell<LocalState>>, error: NvError) -> Self {
-        Self {
-            read_error: Some(error),
-            ..Self::new(order)
-        }
-    }
-
-    fn with_write_error(order: Rc<RefCell<LocalState>>, error: NvError) -> Self {
-        Self {
-            write_error: Some(error),
-            ..Self::new(order)
-        }
-    }
-
-    fn with_record(order: Rc<RefCell<LocalState>>, record: PlugStateRecord) -> Self {
-        let mut store = Self::new(order);
-        store
-            .inner
-            .write(NvItemId::AppEndpoint1, &record.encode())
-            .unwrap();
-        store
-    }
-}
-
-impl NvStorage for TestNv {
-    fn read(&mut self, id: NvItemId, buf: &mut [u8]) -> Result<usize, NvError> {
-        if let Some(error) = self.read_error {
-            return Err(error);
-        }
-        self.inner.read(id, buf)
-    }
-
-    fn write(&mut self, id: NvItemId, data: &[u8]) -> Result<(), NvError> {
-        if let Some(error) = self.write_error {
-            return Err(error);
-        }
-        self.writes = self.writes.wrapping_add(1);
-        self.order.borrow_mut().order.push("checkpoint");
-        self.inner.write(id, data)
-    }
-
-    fn delete(&mut self, id: NvItemId) -> Result<(), NvError> {
-        self.inner.delete(id)
-    }
-
-    fn exists(&mut self, id: NvItemId) -> Result<bool, NvError> {
-        self.inner.exists(id)
-    }
-
-    fn item_length(&mut self, id: NvItemId) -> Result<usize, NvError> {
-        self.inner.item_length(id)
-    }
-
-    fn compact(&mut self) -> Result<(), NvError> {
-        self.inner.compact()
-    }
-}
-
-fn nominal_sample() -> ElectricalSample {
-    ElectricalSample {
-        voltage_mv: 230_000,
-        current_ma: 1_000,
-        active_power_mw: 200_000,
-        frequency_millihz: Some(50_000),
-        total_energy_uwh: 1_000,
-    }
-}
-
-fn over_current_sample() -> ElectricalSample {
-    ElectricalSample {
-        current_ma: 20_000,
-        ..nominal_sample()
-    }
-}
-
 fn child_table(extended_pan_id: [u8; 8]) -> PersistentChildTable {
     let mut table = PersistentChildTable::new(extended_pan_id);
     table
@@ -506,6 +505,15 @@ fn child_table(extended_pan_id: [u8; 8]) -> PersistentChildTable {
     table
 }
 
+/// Write Attributes for one enum8 attribute of the OnOff cluster.
+fn write_on_off_attribute(attribute: u16, value: u8) -> MacFrame {
+    let [low, high] = attribute.to_le_bytes();
+    unicast(
+        zigbee_zcl::ClusterId::ON_OFF.0,
+        &[0x10, 0x43, 0x02, low, high, 0x30, value],
+    )
+}
+
 fn basic_reset_frame() -> MacFrame {
     let zcl = ZclFrame::new_cluster_specific(
         0x42,
@@ -515,7 +523,11 @@ fn basic_reset_frame() -> MacFrame {
     );
     let mut zcl_bytes = [0u8; 16];
     let zcl_len = zcl.serialize(&mut zcl_bytes).unwrap();
+    unicast(zigbee_zcl::ClusterId::BASIC.0, &zcl_bytes[..zcl_len])
+}
 
+/// A secured frame from the coordinator to endpoint 1.
+fn unicast(cluster: u16, zcl: &[u8]) -> MacFrame {
     let aps_header = ApsHeader {
         frame_control: ApsFrameControl {
             frame_type: ApsFrameType::Data as u8,
@@ -524,7 +536,7 @@ fn basic_reset_frame() -> MacFrame {
             ..Default::default()
         },
         dst_endpoint: Some(1),
-        cluster_id: Some(zigbee_zcl::ClusterId::BASIC.0),
+        cluster_id: Some(cluster),
         profile_id: Some(PROFILE_HOME_AUTOMATION),
         src_endpoint: Some(1),
         aps_counter: 2,
@@ -532,8 +544,8 @@ fn basic_reset_frame() -> MacFrame {
     };
     let mut aps = [0u8; 64];
     let aps_header_len = aps_header.serialize(&mut aps);
-    aps[aps_header_len..aps_header_len + zcl_len].copy_from_slice(&zcl_bytes[..zcl_len]);
-    let aps_len = aps_header_len + zcl_len;
+    let aps_len = aps_header_len + zcl.len();
+    aps[aps_header_len..aps_len].copy_from_slice(zcl);
 
     let nwk_header = NwkHeader {
         frame_control: NwkFrameControl {
@@ -633,123 +645,103 @@ fn mgmt_leave_frame(remove_children: bool, rejoin: bool) -> MacFrame {
     MacFrame::from_slice(&bytes[..aad_len + encrypted.len()]).unwrap()
 }
 
-struct TestAppParts<C> {
-    children: C,
-    local: Rc<RefCell<LocalState>>,
-    clock: Rc<Cell<u32>>,
-    meter: TestMeter,
-    protection: ProtectionConfig,
-}
+type TestApp<'a, S, C> =
+    PlugRouterApp<'a, MockMac, S, C, Shared, NoSupervisor, Shared, TestMeter, Shared>;
 
-fn test_app_parts<C>(
-    children: C,
-    local: Rc<RefCell<LocalState>>,
-    clock: Rc<Cell<u32>>,
-    meter: TestMeter,
-    protection: ProtectionConfig,
-) -> TestAppParts<C> {
-    TestAppParts {
-        children,
-        local,
-        clock,
-        meter,
-        protection,
-    }
-}
-
-fn app<'a, S>(
+fn start<'a, S, C>(
     device: &'a mut ZigbeeDevice<MockMac, Router>,
     security: &'a mut S,
     profile: &'a mut TestProfile,
-    local: Rc<RefCell<LocalState>>,
-    clock: Rc<Cell<u32>>,
-    meter: TestMeter,
-    protection: ProtectionConfig,
-) -> PlugRouterApp<
-    'a,
-    MockMac,
-    S,
-    RamChildTableStore,
-    TestLocal,
-    NoSupervisor,
-    TestDiagnostics,
-    TestMeter,
-    TestNv,
-    TestClock,
->
-where
-    S: SecurityStateStore,
-{
-    app_with_children(
-        device,
-        security,
-        profile,
-        test_app_parts(RamChildTableStore::new(), local, clock, meter, protection),
-    )
-}
-
-fn app_with_children<'a, S, C>(
-    device: &'a mut ZigbeeDevice<MockMac, Router>,
-    security: &'a mut S,
-    profile: &'a mut TestProfile,
-    parts: TestAppParts<C>,
-) -> PlugRouterApp<
-    'a,
-    MockMac,
-    S,
-    C,
-    TestLocal,
-    NoSupervisor,
-    TestDiagnostics,
-    TestMeter,
-    TestNv,
-    TestClock,
->
+    children: C,
+    world: &Shared,
+) -> TestApp<'a, S, C>
 where
     S: SecurityStateStore,
     C: ChildTableStore,
 {
-    let TestAppParts {
-        children,
-        local,
-        clock,
-        meter,
-        protection,
-    } = parts;
-    let node = ZigbeeNode::new(device, security, profile);
     let parent = ParentRouterApp::new(
-        node,
+        ZigbeeNode::new(device, security, profile),
         PersistentChildren::new(children),
         &POLICY,
-        RouterParts::new(
-            PlugStatus::new(TestLocal(local.clone())),
-            NoSupervisor,
-            TestDiagnostics(local.clone()),
-        ),
+        RouterParts::new(PlugStatus::new(world.clone()), NoSupervisor, world.clone()),
     )
     .unwrap();
-    PlugRouterApp::new(
-        parent,
-        PlugController::new(PlugSettings::default(), protection, 30),
-        meter,
-        TestNv::new(local),
-        TestClock(clock),
-    )
-    .unwrap()
+    PlugRouterApp::new(parent, TestMeter::default(), world.clone())
+}
+
+/// `let mut app` of a joined plug that has run for a few seconds.
+macro_rules! joined_plug {
+    ($app:ident, $world:ident) => {
+        joined_plug!($app, $world, Shared::new());
+    };
+    ($app:ident, $world:ident, $start:expr) => {
+        let $world = $start;
+        let mut profile = profile();
+        let mut device = device(&mut profile);
+        let mut security = OrderedPlugSecurityStore::commissioned($world.clone());
+        let children =
+            RecordingChildStore::with_table($world.clone(), child_table(EXTENDED_PAN_ID));
+        let mut $app = start(&mut device, &mut security, &mut profile, children, &$world);
+        block_on($app.initialize()).unwrap();
+        $world.run(3_010);
+        block_on($app.step()).unwrap();
+    };
+}
+
+fn attribute_on<S: SecurityStateStore, C: ChildTableStore>(app: &TestApp<'_, S, C>) -> bool {
+    app.router().node().profile().component().is_on()
+}
+
+/// Run both loops until every ordinary change is stored.
+fn settle<S: SecurityStateStore, C: ChildTableStore>(app: &mut TestApp<'_, S, C>, world: &Shared) {
+    for _ in 0..22 {
+        world.run(1_000);
+        block_on(app.step()).unwrap();
+    }
+}
+
+/// A command from the network, as the ZCL dispatcher leaves it.
+fn command<S: SecurityStateStore, C: ChildTableStore>(app: &mut TestApp<'_, S, C>, on: bool) {
+    app.router_mut()
+        .node_mut()
+        .profile_mut()
+        .component_mut()
+        .local_set_on(on);
+}
+
+fn deliver<S: SecurityStateStore, C: ChildTableStore>(
+    app: &mut TestApp<'_, S, C>,
+    frame: MacFrame,
+) {
+    let mac = app.router_mut().node_mut().device_mut().mac_mut();
+    mac.set_rx_delay_us(0);
+    mac.enqueue_rx(McpsDataIndication {
+        src_address: MacAddress::Short(PanId(PAN_ID), ShortAddress::COORDINATOR),
+        dst_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(SHORT_ADDRESS)),
+        lqi: 220,
+        payload: frame,
+        security_use: false,
+    });
+}
+
+/// Deliver one frame and handle it.
+fn receive<S: SecurityStateStore, C: ChildTableStore>(
+    app: &mut TestApp<'_, S, C>,
+    frame: MacFrame,
+) {
+    deliver(app, frame);
+    block_on(app.step()).unwrap();
+    let mac = app.router_mut().node_mut().device_mut().mac_mut();
+    mac.set_rx_delay_us(u32::MAX);
+}
+
+fn wait_for_join_retry<S: SecurityStateStore, C: ChildTableStore>(app: &mut TestApp<'_, S, C>) {
+    let mac = app.router_mut().node_mut().device_mut().mac_mut();
+    block_on(mac.delay_micros(POLICY.join_retry_max_ms * 1_000));
 }
 
 #[test]
-fn button_led_and_network_mapping_keep_stock_policy() {
-    let mut gesture = ButtonGesture::new(30, 4_000);
-    assert_eq!(gesture.sample(0, true), None);
-    assert_eq!(gesture.sample(30, true), None);
-    assert_eq!(
-        gesture.sample(4_030, true),
-        Some(ButtonGestureEvent::LongPress)
-    );
-    assert_eq!(gesture.sample(4_100, false), None);
-    assert_eq!(gesture.sample(4_130, false), None);
-
+fn router_status_maps_to_the_indicator() {
     let archetype = NodeArchetype::ParentRouter;
     for status in [
         RouterStatus::Starting { archetype },
@@ -770,7 +762,6 @@ fn button_led_and_network_mapping_keep_stock_policy() {
     ] {
         assert_eq!(network_status_for_router(status), NetworkStatus::Searching);
     }
-
     assert_eq!(
         network_status_for_router(RouterStatus::Online {
             archetype,
@@ -783,136 +774,96 @@ fn button_led_and_network_mapping_keep_stock_policy() {
         network_status_for_router(RouterStatus::Fault { archetype }),
         NetworkStatus::Fault
     );
-    assert!(status_led_on(NetworkStatus::Searching, false, 0));
-    assert!(!status_led_on(NetworkStatus::Searching, true, 500));
-    assert!(!status_led_on(NetworkStatus::Joined, false, 0));
-    assert!(status_led_on(NetworkStatus::Joined, true, 0));
+}
+
+// --- Switching --------------------------------------------------------------
+
+#[test]
+fn network_commands_and_presses_keep_relay_and_attribute_equal() {
+    joined_plug!(app, world);
+    command(&mut app, true);
+    block_on(app.step()).unwrap();
+    world.run(10);
+    assert!(world.relay_on());
+    settle(&mut app, &world);
+    assert_eq!(world.stored().relay, StoredRelay::Closed);
+
+    world.press(100);
+    assert!(!world.relay_on());
+    assert_eq!(world.stored().relay, StoredRelay::Unsettled, "at once");
+    settle(&mut app, &world);
+    assert!(!attribute_on(&app));
+    assert_eq!(world.stored().relay, StoredRelay::Open);
+
+    world.press(100);
+    assert!(world.relay_on());
+    block_on(app.step()).unwrap();
+    assert!(attribute_on(&app));
+
+    command(&mut app, false);
+    block_on(app.step()).unwrap();
+    assert!(!world.relay_on(), "Off does not wait for the interrupt");
 }
 
 #[test]
-fn always_on_end_device_frontend_reuses_plug_behavior_without_router_claims() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(100));
-    let mut profile = profile();
-    let mut device = end_device(&mut profile);
-    let mut security = security_store();
-    let node = ZigbeeNode::new(&mut device, &mut security, &mut profile);
-    let end_device = AlwaysOnEndDeviceApp::new(
-        node,
-        &POLICY,
-        RouterParts::new(
-            PlugStatus::new(TestLocal(local.clone())),
-            NoSupervisor,
-            NoDiagnostics,
-        ),
-    )
-    .unwrap();
-    let mut app = AlwaysOnEndDevicePlugApp::new(
-        end_device,
-        PlugController::new(PlugSettings::default(), ProtectionConfig::default(), 30),
-        TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-        TestNv::new(local.clone()),
-        TestClock(clock),
-    )
-    .unwrap();
-
-    block_on(app.initialize()).unwrap();
-    assert!(app.end_device().node().device().is_joined());
-    assert!(local.borrow().statuses.contains(&NetworkStatus::Joined));
-
-    local.borrow_mut().pending = Some(LocalRelaySelection {
-        sequence: 1,
-        relay_on: true,
-    });
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(
-        outcome.local_selection,
-        Some(LocalRelaySelection {
-            sequence: 1,
-            relay_on: true,
-        })
-    );
-    assert!(app.end_device().node().profile().component().is_on());
-    assert_eq!(outcome.meter, MeterServiceOutcome::Sample(nominal_sample()));
-    assert_eq!(outcome.checkpoint, CheckpointOutcome::Written);
-}
-
-#[test]
-fn finite_step_maps_network_status_and_keeps_one_twenty_ms_receive_slice() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
+fn an_unpaired_plug_switches_locally_and_pairs_by_itself_at_first_power_up() {
+    let world = Shared::new();
     let mut profile = profile();
     let mut device = device(&mut profile);
-    let mut security = security_store();
-    let children = RecordingChildStore::with_table(local.clone(), child_table(EXTENDED_PAN_ID));
-    let mut app = app_with_children(
+    let mut security = OrderedPlugSecurityStore::new(world.clone());
+    let mut app = start(
         &mut device,
         &mut security,
         &mut profile,
-        test_app_parts(
-            children,
-            local.clone(),
-            clock.clone(),
-            TestMeter::new([]),
-            ProtectionConfig::default(),
-        ),
+        RamChildTableStore::new(),
+        &world,
     );
-
-    local.borrow_mut().order.clear();
-    assert!(matches!(
-        block_on(app.step()),
-        Err(PlugRouterError::NotInitialized)
-    ));
-    block_on(app.initialize()).unwrap();
-    assert!(app.router().node().device().is_joined());
-    assert!(local.borrow().statuses.contains(&NetworkStatus::Searching));
-    assert!(local.borrow().statuses.contains(&NetworkStatus::Joined));
-    assert_eq!(app.router().children().store().loads, 1);
-    assert_eq!(app.router().children().store().stores, 0);
-    assert_eq!(
-        local.borrow().order.first(),
-        Some(&"child-load"),
-        "restore completes during initialize, before the first parent-service step"
-    );
-
-    let before = app.router().node().device().mac().monotonic_micros();
-    let outcome = block_on(app.step()).unwrap();
-    let after = app.router().node().device().mac().monotonic_micros();
-    assert!(outcome.network.is_empty());
-    assert_eq!(after.wrapping_sub(before), 20_000);
-    assert_eq!(outcome.checkpoint, CheckpointOutcome::Written);
-    assert!(!outcome.on_off_ticked);
-    assert_eq!(
-        app.router().children().store().stores,
-        0,
-        "a restored clean child table must not be rewritten"
-    );
-
-    clock.set(99);
-    assert!(!block_on(app.step()).unwrap().on_off_ticked);
-    clock.set(100);
-    assert!(block_on(app.step()).unwrap().on_off_ticked);
-}
-
-#[test]
-fn delayed_step_consumes_all_elapsed_on_off_ticks() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local,
-        clock.clone(),
-        TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-        ProtectionConfig::default(),
-    );
-
     block_on(app.initialize()).unwrap();
     block_on(app.step()).unwrap();
+    assert!(world.steering_attempts() >= 1, "nobody pressed anything");
+    assert!(!app.router().node().device().is_joined());
+    world.run(3_000);
+    assert!(world.led_blinks());
+
+    // A short press switches, also through a search that blocks for longer
+    // than the meter timeout, and does not start another search.
+    let attempts = world.steering_attempts();
+    world.press(100);
+    assert!(world.relay_on());
+    world.run(40_000);
+    assert!(world.relay_on());
+    assert_eq!(world.fault(), None);
+    block_on(app.step()).unwrap();
+    assert!(attribute_on(&app));
+    assert_eq!(world.steering_attempts(), attempts);
+
+    // The same limits apply.
+    world.set_reading(Some(OVERLOAD));
+    world.run(7_000);
+    assert!(!world.relay_on());
+    assert_eq!(world.fault(), Some(Fault::OverCurrent));
+}
+
+#[test]
+fn a_plug_that_lost_its_network_still_switches_locally() {
+    joined_plug!(app, world);
+    // Leave with rejoin, and nobody answers the rejoin.
+    deliver(&mut app, mgmt_leave_frame(false, true));
+    for _ in 0..3 {
+        block_on(app.step()).unwrap();
+    }
+    assert!(app.router().node().device().secure_rejoin_pending());
+    world.run(3_000);
+    world.press(100);
+    assert!(world.relay_on());
+    block_on(app.step()).unwrap();
+    assert!(attribute_on(&app));
+    assert!(app.router().node().device().secure_rejoin_pending());
+}
+
+#[test]
+fn on_with_timed_off_ends_in_the_relay() {
+    joined_plug!(app, world);
     app.router_mut()
         .node_mut()
         .profile_mut()
@@ -921,1146 +872,386 @@ fn delayed_step_consumes_all_elapsed_on_off_ticks() {
         .on_off_mut()
         .handle_command(CMD_ON_WITH_TIMED_OFF, &[0x00, 0x03, 0x00, 0x05, 0x00])
         .unwrap();
-    assert!(app.router().node().profile().component().is_on());
+    block_on(app.step()).unwrap();
+    world.run(10);
+    assert!(world.relay_on());
 
-    clock.set(400);
-    let outcome = block_on(app.step()).unwrap();
-    assert!(outcome.on_off_ticked);
-    assert!(!app.router().node().profile().component().is_on());
+    // The main loop is late, the relay is not.
+    world.run(280);
+    assert!(world.relay_on());
+    world.run(120);
+    assert!(!world.relay_on());
+    block_on(app.step()).unwrap();
+    assert!(!attribute_on(&app));
+    block_on(app.step()).unwrap();
+    assert!(!world.relay_on() && !attribute_on(&app));
 }
 
 #[test]
-fn foreign_child_record_is_cleared_during_initialize_before_parent_service() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
+fn samples_reach_the_clusters() {
+    joined_plug!(app, _world);
+    let sample = ElectricalSample {
+        voltage_mv: 230_000,
+        current_ma: 1_000,
+        active_power_mw: 200_000,
+        frequency_millihz: Some(50_000),
+        total_energy_uwh: 5_000_000,
+    };
+    app.meter_mut().samples.push_back(sample);
+    assert_eq!(block_on(app.step()).unwrap().sample, Some(sample));
+    let plug = app.router().node().profile().component();
+    assert_eq!(plug.inner().total_energy_delivered_wh(), Some(5));
+    assert_eq!(block_on(app.step()).unwrap().sample, None);
+}
+
+// --- Trips and restarts -----------------------------------------------------
+
+#[test]
+fn a_trip_is_stored_before_the_network_step_and_vetoes_every_on() {
+    joined_plug!(app, world);
+    command(&mut app, true);
+    block_on(app.step()).unwrap();
+    world.run(1_000);
+    assert!(world.relay_on());
+
+    world.set_reading(Some(OVERLOAD));
+    world.run(7_000);
+    assert!(!world.relay_on());
+
+    // A Leave makes the network step reset the security store, which shows
+    // where that step runs.
+    deliver(&mut app, mgmt_leave_frame(false, false));
+    world.clear_order();
+    let outcome = block_on(app.step()).unwrap();
+    assert_eq!(outcome.fault, Some(Fault::OverCurrent));
+    assert!(world.position("stored") < world.position("security-reset"));
+    assert_eq!(world.stored().fault, Some(Fault::OverCurrent));
+    assert_eq!(world.stored().relay, StoredRelay::Open);
+    assert!(!attribute_on(&app));
+
+    world.set_reading(Some(GOOD));
+    world.run(5_000);
+    command(&mut app, true);
+    block_on(app.step()).unwrap();
+    world.run(10_000);
+    assert!(!world.relay_on());
+    assert!(!attribute_on(&app));
+}
+
+/// The setting a hub writes with a plain Write Attributes command.
+#[test]
+fn a_written_start_up_setting_survives_a_power_cut_and_decides() {
+    for (value, setting, closes) in [
+        (0x00, StartUp::Off, false),
+        (0x01, StartUp::On, true),
+        (0x02, StartUp::Toggle, true),
+        (0xFF, StartUp::Previous, false),
+    ] {
+        // The relay is off all the time.
+        let first = {
+            joined_plug!(app, world);
+            receive(&mut app, write_on_off_attribute(0x4003, value));
+            settle(&mut app, &world);
+            assert!(!world.relay_on());
+            assert_eq!(world.stored().start_up, setting);
+            world
+        };
+        joined_plug!(app, world, first.power_cycle());
+        let plug = app.router().node().profile().component();
+        assert_eq!(plug.start_up(), value, "reads back");
+        assert_eq!(world.relay_on(), closes, "{setting:?}");
+        assert_eq!(attribute_on(&app), closes);
+    }
+
+    // A value the attribute does not have changes nothing.
+    joined_plug!(app, world);
+    receive(&mut app, write_on_off_attribute(0x4003, 0x05));
+    settle(&mut app, &world);
+    assert_eq!(world.stored().start_up, StartUp::Previous);
+}
+
+/// A main loop that hangs in its next network step has stored "off" already,
+/// even right after another record.
+#[test]
+fn a_start_up_off_is_stored_before_the_next_network_step() {
+    joined_plug!(app, world);
+    command(&mut app, true);
+    settle(&mut app, &world);
+    assert_eq!(world.stored().relay, StoredRelay::Closed);
+    let mut local = world.clone();
+    local.with_control(|control, now_ms| {
+        let state = MainLoopState {
+            start_up: StartUp::Previous,
+            energy_uwh: 0,
+        };
+        control.store(now_ms, state, true).unwrap();
+    });
+    receive(&mut app, write_on_off_attribute(0x4003, 0x00));
+    assert_eq!(world.stored().start_up, StartUp::Off);
+    assert!(world.relay_on(), "nothing changes now");
+    for next in [world.power_cycle(), world.watchdog_reset()] {
+        next.run(5_000);
+        assert!(!next.relay_on());
+    }
+}
+
+#[test]
+fn both_resets_return_the_setting_to_previous() {
+    for factory_reset in [false, true] {
+        joined_plug!(app, world);
+        receive(&mut app, write_on_off_attribute(0x4003, 0x01));
+        settle(&mut app, &world);
+        assert_eq!(world.stored().start_up, StartUp::On);
+        if factory_reset {
+            world.press(4_100);
+            assert!(block_on(app.step()).unwrap().factory_reset);
+        } else {
+            let plug = app.router_mut().node_mut().profile_mut().component_mut();
+            plug.inner_mut().on_off_mut().reset_to_factory_defaults();
+            settle(&mut app, &world);
+        }
+        assert_eq!(world.stored().start_up, StartUp::Previous);
+        let plug = app.router().node().profile().component();
+        assert_eq!(plug.start_up(), 0xFF);
+    }
+}
+
+#[test]
+fn relay_attribute_and_energy_come_back_together() {
+    let first = {
+        joined_plug!(app, world);
+        command(&mut app, true);
+        app.meter_mut().total_energy_uwh = 123_456;
+        settle(&mut app, &world);
+        assert!(world.relay_on());
+        world
+    };
+    for next in [first.power_cycle(), first.watchdog_reset()] {
+        joined_plug!(app, world, next);
+        assert!(world.relay_on());
+        assert!(attribute_on(&app));
+        assert_eq!(app.meter().total_energy_uwh, 123_456);
+    }
+}
+
+// --- Resets and the network -------------------------------------------------
+
+#[test]
+fn a_finite_step_keeps_one_twenty_ms_receive_slice_and_a_clean_child_table() {
+    let world = Shared::new();
     let mut profile = profile();
     let mut device = device(&mut profile);
     let mut security = security_store();
-    let children = RecordingChildStore::with_table(local.clone(), child_table([0xEE; 8]));
-    let mut app = app_with_children(
-        &mut device,
-        &mut security,
-        &mut profile,
-        test_app_parts(
-            children,
-            local.clone(),
-            clock,
-            TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-            ProtectionConfig::default(),
-        ),
-    );
+    let children = RecordingChildStore::with_table(world.clone(), child_table(EXTENDED_PAN_ID));
+    let mut app = start(&mut device, &mut security, &mut profile, children, &world);
+    assert!(matches!(
+        block_on(app.step()),
+        Err(PlugRouterError::NotInitialized)
+    ));
+    block_on(app.initialize()).unwrap();
+    assert!(matches!(
+        block_on(app.initialize()),
+        Err(PlugRouterError::AlreadyInitialized)
+    ));
+    assert!(app.router().node().device().is_joined());
+    assert_eq!(app.router().children().store().loads, 1);
 
-    local.borrow_mut().order.clear();
+    let before = app.router().node().device().mac().monotonic_micros();
+    assert!(block_on(app.step()).unwrap().network.is_empty());
+    let after = app.router().node().device().mac().monotonic_micros();
+    assert_eq!(after.wrapping_sub(before), 20_000);
+    assert_eq!(app.router().children().store().stores, 0);
+}
+
+#[test]
+fn a_foreign_child_record_is_cleared_during_initialize() {
+    let world = Shared::new();
+    let mut profile = profile();
+    let mut device = device(&mut profile);
+    let mut security = security_store();
+    let children = RecordingChildStore::with_table(world.clone(), child_table([0xEE; 8]));
+    let mut app = start(&mut device, &mut security, &mut profile, children, &world);
     block_on(app.initialize()).unwrap();
     let store = app.router().children().store();
-    assert_eq!(store.loads, 1);
-    assert_eq!(store.stores, 1);
+    assert_eq!((store.loads, store.stores), (1, 1));
     assert!(store.table.as_ref().unwrap().is_empty());
-    assert_eq!(
-        &local.borrow().order[..2],
-        ["child-load", "child-clear"],
-        "foreign state is discarded before any steady-state parent service"
-    );
-
     block_on(app.step()).unwrap();
-    assert_eq!(
-        app.router().children().store().stores,
-        1,
-        "discarding a foreign record must leave a clean empty snapshot"
-    );
+    assert_eq!(app.router().children().store().stores, 1);
 }
 
 #[test]
-fn child_snapshot_writes_only_when_dirty_and_recommission_clears_it() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let children = RecordingChildStore::empty(local.clone());
-    let mut app = app_with_children(
-        &mut device,
-        &mut security,
-        &mut profile,
-        test_app_parts(
-            children,
-            local,
-            clock,
-            TestMeter::new([]),
-            ProtectionConfig::default(),
-        ),
-    );
-
-    block_on(app.initialize()).unwrap();
-    assert_eq!(app.router().children().store().loads, 1);
-    assert_eq!(app.router().children().store().stores, 0);
-
+fn a_long_press_stores_relay_off_before_it_resets_the_network() {
+    joined_plug!(app, world);
+    command(&mut app, true);
     block_on(app.step()).unwrap();
-    assert_eq!(
-        app.router().children().store().stores,
-        1,
-        "the initially absent dirty snapshot is committed once"
-    );
-    block_on(app.step()).unwrap();
-    assert_eq!(
-        app.router().children().store().stores,
-        1,
-        "an unchanged child table must not consume another journal slot"
-    );
+    world.run(10);
+    assert!(world.relay_on());
 
-    app.router_mut()
-        .node_mut()
-        .device_mut()
-        .user_action(UserAction::Leave);
+    world.press(4_100);
+    assert!(!world.relay_on(), "the interrupt opens it at once");
+    world.clear_order();
     let outcome = block_on(app.step()).unwrap();
-    assert!(matches!(outcome.network.tick, Some(StackEvent::Left)));
-    assert_eq!(app.router().children().store().stores, 2);
-    assert!(
-        app.router()
-            .children()
-            .store()
-            .table
-            .as_ref()
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn pending_local_selection_is_copied_then_acknowledged() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    local.borrow_mut().pending = Some(LocalRelaySelection {
-        sequence: 7,
-        relay_on: true,
-    });
-
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(
-        outcome.local_selection,
-        Some(LocalRelaySelection {
-            sequence: 7,
-            relay_on: true,
-        })
-    );
-    assert_eq!(local.borrow().acknowledgements, [7]);
-    assert!(app.router().node().profile().component().is_on());
-    assert!(local.borrow().commands.last().unwrap().relay_on);
-}
-
-#[test]
-fn protection_vetoes_meter_trip_and_every_later_on_request() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let meter = TestMeter::new([
-        MeterServiceOutcome::Sample(nominal_sample()),
-        MeterServiceOutcome::Sample(over_current_sample()),
-        MeterServiceOutcome::Sample(over_current_sample()),
-    ]);
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        meter,
-        ProtectionConfig {
-            trip_delay_ms: 0,
-            ..ProtectionConfig::default()
-        },
-    );
-    block_on(app.initialize()).unwrap();
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-
-    block_on(app.step()).unwrap();
-    assert!(local.borrow().commands.last().unwrap().relay_on);
-    block_on(app.step()).unwrap();
-    local.borrow_mut().order.clear();
-    block_on(app.step()).unwrap();
-    assert!(app.controller().trip_reason().is_some());
-    assert!(!app.router().node().profile().component().is_on());
-    assert!(local.borrow().order.contains(&"relay-off-sync"));
-    assert!(!local.borrow().commands.last().unwrap().relay_on);
-
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-    block_on(app.step()).unwrap();
-    assert!(!app.router().node().profile().component().is_on());
-    assert!(!local.borrow().commands.last().unwrap().relay_on);
-}
-
-#[test]
-fn restored_on_state_waits_for_the_first_safe_meter_sample() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let node = ZigbeeNode::new(&mut device, &mut security, &mut profile);
-    let parent = ParentRouterApp::new(
-        node,
-        PersistentChildren::new(RamChildTableStore::new()),
-        &POLICY,
-        RouterParts::new(
-            PlugStatus::new(TestLocal(local.clone())),
-            NoSupervisor,
-            NoDiagnostics,
-        ),
-    )
-    .unwrap();
-    let mut app = PlugRouterApp::new(
-        parent,
-        PlugController::new(PlugSettings::default(), ProtectionConfig::default(), 30),
-        TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-        TestNv::with_record(local.clone(), PlugStateRecord::new(7, true, 55)),
-        TestClock(clock),
-    )
-    .unwrap();
-
-    assert!(app.router().node().profile().component().is_on());
-    assert!(!app.startup_outputs().relay_on);
-    let startup = *local.borrow().commands.last().unwrap();
-    assert!(!startup.relay_on);
-    assert!(startup.relay_inhibited);
-
-    block_on(app.initialize()).unwrap();
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(outcome.meter_safety, MeterSafetyState::Healthy);
-    let healthy = *local.borrow().commands.last().unwrap();
-    assert!(healthy.relay_on);
-    assert!(!healthy.relay_inhibited);
-}
-
-#[test]
-fn dropped_meter_input_latches_fault_and_synchronously_opens_relay() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([
-            MeterServiceOutcome::Sample(nominal_sample()),
-            MeterServiceOutcome::InputDropped,
-        ]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-    block_on(app.step()).unwrap();
-    assert!(local.borrow().commands.last().unwrap().relay_on);
-
-    local.borrow_mut().order.clear();
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(
-        outcome.meter_safety,
-        MeterSafetyState::FaultLatched(MeterFault::InputDropped)
-    );
-    assert!(!app.router().node().profile().component().is_on());
-    assert!(local.borrow().order.contains(&"relay-off-sync"));
-    assert!(!local.borrow().commands.last().unwrap().relay_on);
-}
-
-#[test]
-fn reset_meter_interface_latches_the_same_fail_closed_path() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([
-            MeterServiceOutcome::Sample(nominal_sample()),
-            MeterServiceOutcome::InterfaceReset,
-        ]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-    block_on(app.step()).unwrap();
-
-    local.borrow_mut().order.clear();
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(
-        outcome.meter_safety,
-        MeterSafetyState::FaultLatched(MeterFault::InterfaceReset)
-    );
-    assert!(local.borrow().order.contains(&"relay-off-sync"));
-}
-
-#[test]
-fn stale_meter_timeout_latches_before_network_service() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock.clone(),
-        TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-    block_on(app.step()).unwrap();
-
-    local.borrow_mut().order.clear();
-    clock.set(MeterHealthPolicy::default().stale_timeout_ms);
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(
-        outcome.meter_safety,
-        MeterSafetyState::FaultLatched(MeterFault::Stale)
-    );
-    let relay_off = local
-        .borrow()
-        .order
-        .iter()
-        .position(|entry| *entry == "relay-off-sync")
-        .unwrap();
-    let network_service = local
-        .borrow()
-        .order
-        .iter()
-        .position(|entry| *entry == "security-load");
-    assert!(network_service.is_none() || relay_off < network_service.unwrap());
-}
-
-#[test]
-fn interrupt_meter_watchdog_latches_before_the_software_deadline() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    block_on(app.step()).unwrap();
-    assert_eq!(
-        local.borrow().armed_meter_timeout,
-        Some((
-            MeterHealthPolicy::default().stale_timeout_ms,
-            MeterFault::Stale
-        ))
-    );
-
-    local.borrow_mut().order.clear();
-    local.borrow_mut().meter_timeout = Some(MeterFault::Stale);
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(
-        outcome.meter_safety,
-        MeterSafetyState::FaultLatched(MeterFault::Stale)
-    );
-    let order = &local.borrow().order;
-    let relay_off = order
-        .iter()
-        .position(|entry| *entry == "relay-off-sync")
-        .unwrap();
-    let release = order
-        .iter()
-        .position(|entry| *entry == "meter-inhibit-release")
-        .unwrap();
-    assert!(relay_off < release);
-}
-
-#[test]
-fn missing_startup_sample_times_out_fail_closed() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock.clone(),
-        TestMeter::new([]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    clock.set(MeterHealthPolicy::default().startup_timeout_ms);
-
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(
-        outcome.meter_safety,
-        MeterSafetyState::FaultLatched(MeterFault::StartupTimeout)
-    );
-    assert!(local.borrow().order.contains(&"relay-off-sync"));
-}
-
-#[test]
-fn factory_reset_orders_relay_off_before_app_checkpoint_before_network_reset() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(1_000));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let children = RecordingChildStore::with_table(local.clone(), child_table(EXTENDED_PAN_ID));
-    let mut app = app_with_children(
-        &mut device,
-        &mut security,
-        &mut profile,
-        test_app_parts(
-            children,
-            local.clone(),
-            clock,
-            TestMeter::new([]),
-            ProtectionConfig::default(),
-        ),
-    );
-    block_on(app.initialize()).unwrap();
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-    block_on(app.step()).unwrap();
-
-    local.borrow_mut().order.clear();
-    local.borrow_mut().factory_reset = true;
-    let outcome = block_on(app.step()).unwrap();
-    assert!(outcome.factory_reset_requested);
+    assert!(outcome.factory_reset);
     assert!(outcome.network.is_empty());
+    assert!(world.position("stored") < world.position("security-reset"));
+    assert!(world.position("security-reset") < world.position("child-clear"));
+    assert_eq!(world.stored().relay, StoredRelay::Open);
+    assert!(!attribute_on(&app));
     assert!(!app.router().node().device().is_joined());
-    assert!(!app.router().node().profile().component().is_on());
-    assert_eq!(
-        app.router().children().store().stores,
-        1,
-        "urgent factory reset clears the durable child journal exactly once"
-    );
-    assert!(
-        app.router()
-            .children()
-            .store()
-            .table
-            .as_ref()
-            .unwrap()
-            .is_empty()
-    );
-    let order = &local.borrow().order;
-    let relay_off = order
-        .iter()
-        .position(|entry| *entry == "relay-off-sync")
-        .unwrap();
-    let checkpoint = order
-        .iter()
-        .position(|entry| *entry == "checkpoint")
-        .unwrap();
-    let child_clear = order
-        .iter()
-        .position(|entry| *entry == "child-clear")
-        .unwrap();
-    let inhibit_release = order
-        .iter()
-        .position(|entry| *entry == "reset-inhibit-release")
-        .unwrap();
-    assert!(relay_off < checkpoint);
-    assert!(checkpoint < child_clear);
-    assert!(child_clear < inhibit_release);
+
+    // Pairing starts with the next step.
+    world.world.borrow_mut().diagnostics.clear();
+    block_on(app.step()).unwrap();
+    assert_eq!(world.steering_attempts(), 1);
 }
 
 #[test]
-fn network_requested_reset_uses_the_same_relay_checkpoint_transaction() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(1_000));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = OrderedPlugSecurityStore::commissioned(local.clone());
-    let children = RecordingChildStore::with_table(local.clone(), child_table(EXTENDED_PAN_ID));
-    let mut app = app_with_children(
-        &mut device,
-        &mut security,
-        &mut profile,
-        test_app_parts(
-            children,
-            local.clone(),
-            clock,
-            TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-            ProtectionConfig::default(),
-        ),
-    );
-    block_on(app.initialize()).unwrap();
+fn a_factory_reset_keeps_a_latched_trip() {
+    joined_plug!(app, world);
+    command(&mut app, true);
     block_on(app.step()).unwrap();
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-    block_on(app.step()).unwrap();
+    world.run(1_000);
+    world.set_reading(Some(OVERLOAD));
+    world.run(7_000);
+    world.set_reading(Some(GOOD));
+    world.press(4_100);
+    let outcome = block_on(app.step()).unwrap();
+    assert!(outcome.factory_reset);
+    assert_eq!(outcome.fault, Some(Fault::OverCurrent));
+    assert_eq!(world.stored().fault, Some(Fault::OverCurrent));
+}
 
-    local.borrow_mut().order.clear();
+#[test]
+fn a_failed_store_stops_before_the_network_reset() {
+    joined_plug!(app, world);
+    command(&mut app, true);
+    block_on(app.step()).unwrap();
+    world.run(10);
+    world.press(4_100);
+    world.flash.cut_after(0);
+    world.clear_order();
+    assert!(matches!(
+        block_on(app.step()),
+        Err(PlugRouterError::Storage(StorageError))
+    ));
+    assert!(!world.relay_on());
+    for event in ["security-load", "security-reset", "steering", "child-clear"] {
+        assert!(!world.happened(event), "{event}");
+    }
+}
+
+#[test]
+fn a_network_reset_opens_the_relay_and_stores_that_first() {
+    joined_plug!(app, world);
+    command(&mut app, true);
+    block_on(app.step()).unwrap();
+    world.run(10);
+    world.clear_order();
     app.router_mut()
         .node_mut()
         .device_mut()
         .user_action(UserAction::FactoryReset);
     let outcome = block_on(app.step()).unwrap();
     assert!(matches!(outcome.network.tick, Some(StackEvent::Left)));
-    assert!(!app.router().node().profile().component().is_on());
-    assert!(!app.router().node().device().is_joined());
-
-    let order = &local.borrow().order;
-    let relay_off = order
-        .iter()
-        .position(|entry| *entry == "relay-off-sync")
-        .unwrap();
-    let checkpoint = order
-        .iter()
-        .position(|entry| *entry == "checkpoint")
-        .unwrap();
-    let security_reset = order
-        .iter()
-        .position(|entry| *entry == "security-reset")
-        .unwrap();
-    let child_clear = order
-        .iter()
-        .position(|entry| *entry == "child-clear")
-        .unwrap();
-    let inhibit_release = order
-        .iter()
-        .position(|entry| *entry == "reset-inhibit-release")
-        .unwrap();
-    assert!(relay_off < checkpoint);
-    assert!(checkpoint < security_reset);
-    assert!(security_reset < child_clear);
-    assert!(child_clear < inhibit_release);
+    assert!(!world.relay_on());
+    let relay_off = world.position("relay-off");
+    let stored = world.position("stored");
+    assert!(relay_off < stored);
+    assert!(stored < world.position("security-reset"));
+    assert!(world.position("security-reset") < world.position("child-clear"));
 }
 
 #[test]
-fn basic_reset_synchronously_opens_and_checkpoints_without_leaving_network() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(1_000));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let children = RecordingChildStore::with_table(local.clone(), child_table(EXTENDED_PAN_ID));
-    let mut app = app_with_children(
-        &mut device,
-        &mut security,
-        &mut profile,
-        test_app_parts(
-            children,
-            local.clone(),
-            clock,
-            TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-            ProtectionConfig::default(),
-        ),
-    );
-    block_on(app.initialize()).unwrap();
+fn a_basic_reset_opens_the_relay_and_stays_in_the_network() {
+    joined_plug!(app, world);
+    command(&mut app, true);
     block_on(app.step()).unwrap();
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-    block_on(app.step()).unwrap();
-
-    let mac = app.router_mut().node_mut().device_mut().mac_mut();
-    mac.set_rx_delay_us(0);
-    mac.enqueue_rx(McpsDataIndication {
-        src_address: MacAddress::Short(PanId(PAN_ID), ShortAddress::COORDINATOR),
-        dst_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(SHORT_ADDRESS)),
-        lqi: 220,
-        payload: basic_reset_frame(),
-        security_use: false,
-    });
-    local.borrow_mut().order.clear();
-
+    world.run(10);
+    deliver(&mut app, basic_reset_frame());
+    world.clear_order();
     let outcome = block_on(app.step()).unwrap();
     assert!(matches!(
         outcome.network.incoming,
         Some(StackEvent::BasicResetToFactoryDefaults)
     ));
     assert!(app.router().node().device().is_joined());
-    assert!(!app.router().node().profile().component().is_on());
-    assert_eq!(app.router().children().store().stores, 0);
-
-    let order = &local.borrow().order;
-    let relay_off = order
-        .iter()
-        .position(|entry| *entry == "relay-off-sync")
-        .unwrap();
-    let checkpoint = order
-        .iter()
-        .position(|entry| *entry == "checkpoint")
-        .unwrap();
-    assert!(relay_off < checkpoint);
-    assert!(!order.contains(&"security-reset"));
-    assert!(!order.contains(&"child-clear"));
+    assert!(!attribute_on(&app));
+    assert!(world.position("relay-off") < world.position("withdrawn"));
+    assert!(!world.happened("security-reset"));
+    assert!(!world.happened("child-clear"));
 }
 
 #[test]
-fn accepted_leave_does_not_clear_children_before_the_app_checkpoint() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(1_000));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let children = RecordingChildStore::with_table(local.clone(), child_table(EXTENDED_PAN_ID));
-    let mut app = app_with_children(
-        &mut device,
-        &mut security,
-        &mut profile,
-        test_app_parts(
-            children,
-            local.clone(),
-            clock,
-            TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-            ProtectionConfig::default(),
-        ),
-    );
-    block_on(app.initialize()).unwrap();
+fn an_accepted_leave_keeps_the_children_until_the_plug_state_is_stored() {
+    joined_plug!(app, world);
+    command(&mut app, true);
     block_on(app.step()).unwrap();
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-    block_on(app.step()).unwrap();
-
-    let mac = app.router_mut().node_mut().device_mut().mac_mut();
-    mac.set_rx_delay_us(0);
-    mac.enqueue_rx(McpsDataIndication {
-        src_address: MacAddress::Short(PanId(PAN_ID), ShortAddress::COORDINATOR),
-        dst_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(SHORT_ADDRESS)),
-        lqi: 220,
-        payload: mgmt_leave_frame(true, false),
-        security_use: false,
-    });
-    app.app_state_mut().write_error = Some(NvError::HardwareError);
-    local.borrow_mut().order.clear();
-
-    assert!(matches!(
-        block_on(app.step()),
-        Err(PlugRouterError::AppState(NvError::HardwareError))
-    ));
+    world.run(10);
+    deliver(&mut app, mgmt_leave_frame(true, false));
+    world.flash.cut_after(0);
+    world.clear_order();
+    assert!(block_on(app.step()).is_err());
+    // The core makes the Leave itself durable at once, so a power cut cannot
+    // bring the old network back. The children wait for the plug state.
     assert!(app.router().factory_reset_pending());
-    assert_eq!(app.router().children().store().stores, 0);
-    assert_eq!(
-        app.router()
-            .children()
-            .store()
-            .table
-            .as_ref()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(!local.borrow().order.contains(&"child-clear"));
-    assert!(!local.borrow().order.contains(&"security-reset"));
+    assert!(!world.happened("child-clear"));
+    assert!(!world.relay_on());
 
-    app.app_state_mut().write_error = None;
-    local.borrow_mut().order.clear();
+    world.flash.cut_after(usize::MAX);
+    world.clear_order();
     block_on(app.step()).unwrap();
-    let order = &local.borrow().order;
-    let checkpoint = order
-        .iter()
-        .position(|entry| *entry == "checkpoint")
-        .unwrap();
-    let child_clear = order
-        .iter()
-        .position(|entry| *entry == "child-clear")
-        .unwrap();
-    assert!(checkpoint < child_clear);
+    assert!(world.position("stored") < world.position("child-clear"));
 }
 
 #[test]
-fn local_four_second_reset_is_durable_before_an_already_due_steering_retry() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(4_030));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = OrderedPlugSecurityStore::new(local.clone());
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    assert!(!app.router().node().device().is_joined());
-
-    block_on(
-        app.router_mut()
-            .node_mut()
-            .device_mut()
-            .mac_mut()
-            .delay_micros(POLICY.join_retry_initial_ms * 1_000),
-    );
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-
-    let mut gesture = ButtonGesture::new(30, 4_000);
-    assert_eq!(gesture.sample(0, true), None);
-    assert_eq!(gesture.sample(30, true), None);
-    assert_eq!(
-        gesture.sample(4_030, true),
-        Some(ButtonGestureEvent::LongPress)
-    );
-
-    local.borrow_mut().order.clear();
-    local.borrow_mut().factory_reset = true;
-    let outcome = block_on(app.step()).unwrap();
-    assert!(outcome.factory_reset_requested);
-    assert!(outcome.network.is_empty());
-    assert!(!app.router().node().device().is_joined());
-    assert!(!app.router().node().profile().component().is_on());
-
-    let order = local.borrow();
-    let relay_off = order
-        .order
-        .iter()
-        .position(|entry| *entry == "relay-off-sync")
-        .unwrap();
-    let checkpoint = order
-        .order
-        .iter()
-        .position(|entry| *entry == "checkpoint")
-        .unwrap();
-    let security_load = order
-        .order
-        .iter()
-        .position(|entry| *entry == "security-load")
-        .unwrap();
-    let security_reset = order
-        .order
-        .iter()
-        .position(|entry| *entry == "security-reset")
-        .unwrap();
-    assert!(relay_off < checkpoint);
-    assert!(checkpoint < security_load);
-    assert!(security_load < security_reset);
-    assert!(!order.order.contains(&"steering"));
-    drop(order);
-
+fn a_removed_plug_stays_dark_until_a_long_press_starts_pairing() {
+    joined_plug!(app, world);
+    deliver(&mut app, mgmt_leave_frame(false, false));
     block_on(app.step()).unwrap();
-    assert!(local.borrow().order.contains(&"steering"));
-
-    let mut encoded = [0u8; PlugStateRecord::LEN];
-    assert_eq!(
-        app.app_state_mut()
-            .read(NvItemId::AppEndpoint1, &mut encoded)
-            .unwrap(),
-        PlugStateRecord::LEN
-    );
-    assert!(!PlugStateRecord::decode(encoded).unwrap().relay_on);
-}
-
-#[test]
-fn reset_checkpoint_failure_stops_before_network_reset_or_due_steering() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(4_030));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = OrderedPlugSecurityStore::new(local.clone());
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    block_on(
-        app.router_mut()
-            .node_mut()
-            .device_mut()
-            .mac_mut()
-            .delay_micros(POLICY.join_retry_initial_ms * 1_000),
-    );
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-    app.app_state_mut().write_error = Some(NvError::HardwareError);
-
-    local.borrow_mut().order.clear();
-    local.borrow_mut().factory_reset = true;
-    assert!(matches!(
-        block_on(app.step()),
-        Err(PlugRouterError::AppState(NvError::HardwareError))
-    ));
-
-    let order = local.borrow();
-    let relay_off = order
-        .order
-        .iter()
-        .position(|entry| *entry == "relay-off-sync")
-        .unwrap();
-    assert!(!order.order[relay_off + 1..].contains(&"checkpoint"));
-    assert!(!order.order.contains(&"security-load"));
-    assert!(!order.order.contains(&"security-reset"));
-    assert!(!order.order.contains(&"steering"));
-    assert!(!order.order.contains(&"reset-inhibit-release"));
-}
-
-fn steering_attempts(local: &Rc<RefCell<LocalState>>) -> usize {
-    local
-        .borrow()
-        .diagnostics
-        .iter()
-        .filter(|event| matches!(event, DiagnosticEvent::CommissioningAttempt { .. }))
-        .count()
-}
-
-fn awaiting_request_recorded(local: &Rc<RefCell<LocalState>>) -> bool {
-    local
-        .borrow()
-        .diagnostics
-        .contains(&DiagnosticEvent::AwaitingCommissioningRequest)
-}
-
-#[test]
-fn remote_leave_stays_dark_until_a_short_press_requests_steering() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(1_000));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = OrderedPlugSecurityStore::commissioned(local.clone());
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    block_on(app.step()).unwrap();
-    assert!(app.router().node().device().is_joined());
-    assert_eq!(local.borrow().joined, Some(true));
-
-    let mac = app.router_mut().node_mut().device_mut().mac_mut();
-    mac.set_rx_delay_us(0);
-    mac.enqueue_rx(McpsDataIndication {
-        src_address: MacAddress::Short(PanId(PAN_ID), ShortAddress::COORDINATOR),
-        dst_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(SHORT_ADDRESS)),
-        lqi: 220,
-        payload: mgmt_leave_frame(false, false),
-        security_use: false,
-    });
-    block_on(app.step()).unwrap();
-    assert!(!app.router().node().device().is_joined());
     assert!(app.router().awaiting_commissioning_request());
-    assert_eq!(local.borrow().joined, Some(false));
-    assert_eq!(
-        local.borrow().statuses.last(),
-        Some(&NetworkStatus::Offline)
-    );
-    assert!(local.borrow().order.contains(&"security-reset"));
-    assert!(awaiting_request_recorded(&local));
-    local.borrow_mut().diagnostics.clear();
+    world.world.borrow_mut().diagnostics.clear();
 
     // Well past every join backoff: a removed plug never searches by itself.
     for _ in 0..4 {
-        let mac = app.router_mut().node_mut().device_mut().mac_mut();
-        block_on(mac.delay_micros(POLICY.join_retry_max_ms * 1_000));
-        let outcome = block_on(app.step()).unwrap();
-        assert_eq!(outcome.commissioning_request, None);
+        wait_for_join_retry(&mut app);
+        block_on(app.step()).unwrap();
     }
-    assert_eq!(steering_attempts(&local), 0);
-    assert_eq!(
-        local.borrow().statuses.last(),
-        Some(&NetworkStatus::Offline)
-    );
+    assert_eq!(world.steering_attempts(), 0);
+    world.run(3_000);
+    assert!(!world.led_blinks());
 
-    local.borrow_mut().commissioning_request = true;
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(
-        outcome.commissioning_request,
-        Some(CommissioningRequestOutcome::Started)
-    );
+    // A short press switches the relay and still does not search.
+    world.press(100);
+    assert!(world.relay_on());
+    block_on(app.step()).unwrap();
+    assert_eq!(world.steering_attempts(), 0);
+
+    world.press(4_100);
+    assert!(world.led_blinks());
+    block_on(app.step()).unwrap();
+    block_on(app.step()).unwrap();
     assert!(!app.router().awaiting_commissioning_request());
-    assert!(
-        local
-            .borrow()
-            .diagnostics
-            .contains(&DiagnosticEvent::CommissioningRequested)
-    );
-    assert_eq!(steering_attempts(&local), 1);
-    assert_ne!(
-        local.borrow().statuses.last(),
-        Some(&NetworkStatus::Offline)
-    );
+    assert_eq!(world.steering_attempts(), 1);
 }
 
 #[test]
-fn press_latched_during_a_network_reset_steers_once_the_reset_commits() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(1_000));
+fn the_end_device_frontend_shares_the_same_behavior() {
+    let world = Shared::new();
     let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = OrderedPlugSecurityStore::commissioned(local.clone());
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    block_on(app.step()).unwrap();
-    app.router_mut()
-        .node_mut()
-        .profile_mut()
-        .component_mut()
-        .local_set_on(true);
-    block_on(app.step()).unwrap();
-
-    // Make the reset commit on a later step, as an interrupted checkpoint
-    // would, so the press lands while the reset is still pending.
-    let mac = app.router_mut().node_mut().device_mut().mac_mut();
-    mac.set_rx_delay_us(0);
-    mac.enqueue_rx(McpsDataIndication {
-        src_address: MacAddress::Short(PanId(PAN_ID), ShortAddress::COORDINATOR),
-        dst_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(SHORT_ADDRESS)),
-        lqi: 220,
-        payload: mgmt_leave_frame(false, false),
-        security_use: false,
-    });
-    app.app_state_mut().write_error = Some(NvError::HardwareError);
-    assert!(block_on(app.step()).is_err());
-    assert!(app.router().factory_reset_pending());
-    app.app_state_mut().write_error = None;
-    local.borrow_mut().commissioning_request = true;
-    local.borrow_mut().diagnostics.clear();
-
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(outcome.commissioning_request, None);
-    assert!(!app.router().factory_reset_pending());
-    assert!(app.router().awaiting_commissioning_request());
-    assert!(local.borrow().commissioning_request);
-
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(
-        outcome.commissioning_request,
-        Some(CommissioningRequestOutcome::Started)
-    );
-    assert!(!app.router().awaiting_commissioning_request());
-    assert_eq!(steering_attempts(&local), 1);
-}
-
-#[test]
-fn commissioning_request_reaching_a_joined_plug_toggles_the_relay() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
+    let mut device = end_device(&mut profile);
     let mut security = security_store();
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
-        ProtectionConfig::default(),
-    );
+    let end_device = AlwaysOnEndDeviceApp::new(
+        ZigbeeNode::new(&mut device, &mut security, &mut profile),
+        &POLICY,
+        RouterParts::new(PlugStatus::new(world.clone()), NoSupervisor, NoDiagnostics),
+    )
+    .unwrap();
+    let mut app = AlwaysOnEndDevicePlugApp::new(end_device, TestMeter::default(), world.clone());
     block_on(app.initialize()).unwrap();
+    assert!(app.end_device().node().device().is_joined());
+    world.run(3_000);
+    world.press(100);
+    assert!(world.relay_on());
     block_on(app.step()).unwrap();
-    assert!(app.router().node().device().is_joined());
-    assert!(!app.router().node().profile().component().is_on());
-
-    local.borrow_mut().commissioning_request = true;
-    let outcome = block_on(app.step()).unwrap();
-    assert_eq!(
-        outcome.commissioning_request,
-        Some(CommissioningRequestOutcome::ToggledRelay)
-    );
-    assert!(app.router().node().device().is_joined());
-    assert!(app.router().node().profile().component().is_on());
-    assert!(local.borrow().commands.last().unwrap().relay_on);
-}
-
-#[test]
-fn factory_new_power_on_steers_without_a_button_press() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = OrderedPlugSecurityStore::new(local.clone());
-    security.reset_written = true;
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    assert!(!app.router().node().device().is_joined());
-    assert!(!app.router().awaiting_commissioning_request());
-    assert!(!awaiting_request_recorded(&local));
-    assert_eq!(steering_attempts(&local), 1);
-    assert_eq!(local.borrow().joined, Some(false));
-    assert_ne!(
-        local.borrow().statuses.last(),
-        Some(&NetworkStatus::Offline)
-    );
-}
-
-#[test]
-fn clearing_a_trip_restores_the_network_indicator() {
-    let local = Rc::new(RefCell::new(LocalState::default()));
-    let clock = Rc::new(Cell::new(0));
-    let mut profile = profile();
-    let mut device = device(&mut profile);
-    let mut security = security_store();
-    let mut app = app(
-        &mut device,
-        &mut security,
-        &mut profile,
-        local.clone(),
-        clock,
-        TestMeter::new([
-            MeterServiceOutcome::Sample(nominal_sample()),
-            MeterServiceOutcome::InputDropped,
-        ]),
-        ProtectionConfig::default(),
-    );
-    block_on(app.initialize()).unwrap();
-    block_on(app.step()).unwrap();
-    block_on(app.step()).unwrap();
-    assert_eq!(local.borrow().statuses.last(), Some(&NetworkStatus::Fault));
-
-    local.borrow_mut().clear_trip = true;
-    block_on(app.step()).unwrap();
-    assert_eq!(local.borrow().statuses.last(), Some(&NetworkStatus::Joined));
-}
-
-#[test]
-fn checkpoint_keeps_record_slot_format_wear_bound_and_fail_closed_errors() {
-    let order = Rc::new(RefCell::new(LocalState::default()));
-    let mut nv = TestNv::new(order.clone());
-    let initial = PlugStateRecord::new(41, true, 9_876_543);
-    nv.inner
-        .write(NvItemId::AppEndpoint1, &initial.encode())
-        .unwrap();
-    let (mut checkpoint, restored) = AppStateCheckpoint::restore(&mut nv).unwrap();
-    assert!(restored.relay_on);
-    assert_eq!(restored.energy_uwh, 9_876_543);
-    assert_eq!(checkpoint.sequence(), 41);
-
-    assert_eq!(
-        checkpoint
-            .maybe_write(&mut nv, 10, true, 9_876_544)
-            .unwrap(),
-        CheckpointOutcome::Written
-    );
-    assert_eq!(
-        checkpoint
-            .maybe_write(&mut nv, 11, true, 9_876_545)
-            .unwrap(),
-        CheckpointOutcome::Unchanged
-    );
-    assert_eq!(
-        checkpoint
-            .maybe_write(
-                &mut nv,
-                10 + APP_STATE_CHECKPOINT_INTERVAL_MS,
-                true,
-                9_876_546,
-            )
-            .unwrap(),
-        CheckpointOutcome::Written
-    );
-    assert_eq!(
-        checkpoint
-            .maybe_write(&mut nv, 12, false, 9_876_546)
-            .unwrap(),
-        CheckpointOutcome::Written
-    );
-
-    let mut encoded = [0u8; PlugStateRecord::LEN];
-    assert_eq!(
-        nv.read(NvItemId::AppEndpoint1, &mut encoded).unwrap(),
-        PlugStateRecord::LEN
-    );
-    let record = PlugStateRecord::decode(encoded).unwrap();
-    assert!(!record.relay_on);
-    assert_eq!(record.energy_uwh, 9_876_546);
-
-    let mut failed = TestNv::with_read_error(order.clone(), NvError::HardwareError);
-    assert!(matches!(
-        AppStateCheckpoint::restore(&mut failed),
-        Err(NvError::HardwareError)
-    ));
-
-    let mut failed = TestNv::with_write_error(order, NvError::HardwareError);
-    let (mut checkpoint, _) = AppStateCheckpoint::restore(&mut failed).unwrap();
-    assert!(matches!(
-        checkpoint.maybe_write(&mut failed, 0, true, 1),
-        Err(NvError::HardwareError)
-    ));
+    assert!(app.end_device().node().profile().component().is_on());
 }

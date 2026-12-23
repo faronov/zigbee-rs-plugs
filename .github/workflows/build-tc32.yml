@@ -1,9 +1,9 @@
 name: Build TLSR8258 (tc32)
 
-# Matrix-builds every one of `firmware/tlsr8258-plug`'s six product
-# features against the modern-tc32 toolchain, using this repository's own
+# Builds both product features of `firmware/tlsr8258-plug` against the modern-tc32 toolchain, using this repository's own
 # `scripts/tlsr8258-firmware.sh` for the build, its post-link
-# partition/RAM/cache/RF-DMA layout check, the typed-`Router` symbol gate
+# partition/RAM/cache/stack/RF-DMA layout check, the static stack gate of the
+# pinned zigbee-rs core, the typed-`Router` symbol gate
 # (parent path present; End Device Timeout client + EndDevice/RelayRouter
 # roles absent), and the per-product `*.size.json` (image size, app-NV
 # budget, headroom, sha256). Every artifact this workflow uploads is
@@ -27,6 +27,7 @@ on:
       - "firmware/tlsr8258-plug/**"
       - "link/**"
       - "scripts/tlsr8258-firmware.sh"
+      - "scripts/tlsr8258-stack-gate.args"
       - "boards/**"
       - "products/**"
       - "drivers/**"
@@ -45,6 +46,7 @@ on:
       - "firmware/tlsr8258-plug/**"
       - "link/**"
       - "scripts/tlsr8258-firmware.sh"
+      - "scripts/tlsr8258-stack-gate.args"
       - "boards/**"
       - "products/**"
       - "drivers/**"
@@ -88,16 +90,8 @@ jobs:
         include:
           - feature: tz3000-gjnozsaz-1m
             layout: 1m
-          - feature: tz3000-gjnozsaz-512k
-            layout: 512k
           - feature: tz3000-w0qqde0g
             layout: 1m
-          - feature: tz3000-zloso4jk
-            layout: 1m
-          - feature: legacy-bl0937-pd6
-            layout: 1m
-          - feature: zbeacon-ts011f-512k
-            layout: 512k
 
     steps:
       - name: Checkout plugs

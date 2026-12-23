@@ -4,7 +4,7 @@ Implementation in this repository is original. Public sources are used for
 hardware connections, product identifiers, protocol constants, and safety
 boundaries.
 
-## Current experiment-branch implementation
+## Implementation
 
 - Shared plug application:
   [`apps/plug-router`](../apps/plug-router/).
@@ -15,13 +15,11 @@ boundaries.
 - EFR32 proof product/layout:
   [`products/plug-efr32-proof`](../products/plug-efr32-proof/).
 - Core router frontend:
-  [`apps/router@14ba6df`](https://github.com/faronov/zigbee-rs/tree/14ba6df7309602cc31a08e97667c732d61b9580d/apps/router).
+  [`apps/router@ebafbd9`](https://github.com/faronov/zigbee-rs/tree/ebafbd9d49efd7787b19ff6676e675f1df325971/apps/router).
 - Core runtime, EFR32/TLSR8258 HALs, and MAC backends:
-  [`faronov/zigbee-rs@14ba6df`](https://github.com/faronov/zigbee-rs/tree/14ba6df7309602cc31a08e97667c732d61b9580d).
+  [`faronov/zigbee-rs@ebafbd9`](https://github.com/faronov/zigbee-rs/tree/ebafbd9d49efd7787b19ff6676e675f1df325971).
 
-The manifests pin this exact core revision as a Git dependency. The public
-zigbee-rs GitHub Pages book reflects the deployed main branch and will not show
-this migration until the core branch is merged and Pages is deployed.
+The manifests pin this exact core revision as a Git dependency.
 
 ## External hardware and protocol sources
 
@@ -31,6 +29,13 @@ this migration until the core branch is merged and Pages is deployed.
   [`slacky1965/tuya_plug_ts011f_zrd@d2e0eaa`](https://github.com/slacky1965/tuya_plug_ts011f_zrd/tree/d2e0eaa47539dd75229b12cde347ba9150c348a9).
 - Experimental 512 KiB `_TZ3000_gjnozsaz` stock identity:
   [`slacky1965/tuya_plug_ts011f_zrd@5f8f1ea`](https://github.com/slacky1965/tuya_plug_ts011f_zrd/tree/5f8f1ea3332ec069343ab3323675b98e5c80c7c1).
+- Independent TS011F/BL0942 implementation (pins, UART, protection defaults;
+  its reference coefficients agree with `common_reference_board` within 2%):
+  [`pvvx/TlsrSmartSwitch@2d130ef`](https://github.com/pvvx/TlsrSmartSwitch/tree/2d130ef9ef685442215a929fd506dbb50a9f1ecf).
+- TLSR8656 (512 KiB `_TZ3000_gjnozsaz`): 64 KiB SRAM, 512 KiB flash,
+  [Telink datasheet](https://www.mouser.com/datasheet/2/1039/DS_TLSR8656_E_Datasheet_for_Telink_Zigbee_RF4CE_So-2301433.pdf).
+- BRD4181A part number and pins:
+  [Silicon Labs UG386](https://www.silabs.com/documents/public/user-guides/ug386-brd4181a-user-guide.pdf).
 - BL0942 register protocol:
   [Belling BL0942 V1.06 datasheet](https://www.belling.com.cn/media/file_object/bel_product/BL0942/datasheet/BL0942_V1.06_en.pdf).
 - ZiGate Trust Center authentication fix:

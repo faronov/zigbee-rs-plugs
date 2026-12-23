@@ -20,6 +20,7 @@ TC32_TOOLCHAIN="${TC32_TOOLCHAIN:-$DEFAULT_TOOLCHAIN}"
 CARGO_BIN="${CARGO_BIN:-$TC32_TOOLCHAIN/bin/cargo}"
 LLVM_NM="${LLVM_NM:-$TC32_TOOLCHAIN/llvm/bin/llvm-nm}"
 LLVM_OBJCOPY="${LLVM_OBJCOPY:-$TC32_TOOLCHAIN/llvm/bin/llvm-objcopy}"
+LLVM_OBJDUMP="${LLVM_OBJDUMP:-$TC32_TOOLCHAIN/llvm/bin/llvm-objdump}"
 
 usage() {
     cat >&2 <<'EOF'
@@ -32,8 +33,9 @@ usage: scripts/tlsr8258-firmware.sh <check|build> <crate-dir> <binary-name> <512
                 verify the post-link partition/RAM/cache/RF-DMA layout against
                 link/tlsr8258-<512k|1m>.x, assert the typed-Router symbol gate
                 (parent path present; End Device Timeout client + EndDevice/
-                RelayRouter roles absent), and write <binary>.size.json
-                (image size, app-NV budget, headroom, sha256)
+                RelayRouter roles absent), run the static stack gate of the
+                pinned zigbee-rs core, and write <binary>.size.json (image
+                size, budget, static RAM, spare RAM, sha256)
 
   <crate-dir>       firmware crate manifest directory (relative to the repo
                     root, or absolute)
@@ -48,7 +50,7 @@ usage: scripts/tlsr8258-firmware.sh <check|build> <crate-dir> <binary-name> <512
 Environment:
   TC32_TOOLCHAIN  modern-tc32 (https://github.com/modern-tc32) toolchain
                   root. Default: ROOT/.toolchains/tc32-1.98.1-20261003-31a272
-  CARGO_BIN, LLVM_NM, LLVM_OBJCOPY  override individual tool paths
+  CARGO_BIN, LLVM_NM, LLVM_OBJCOPY, LLVM_OBJDUMP  override individual tool paths
 
 This script never flashes a device. It intentionally has no `flash`
 command: no flashing procedure for these boards has been proven from this
@@ -121,14 +123,20 @@ verify_symbols() {
     fi
 
     # ── parent-present ───────────────────────────────────────────────────────
-    # The device is monomorphized for `zigbee_runtime::role::Router`, it links
-    # the concrete child-serving path (`handle_child_rejoin_request`), and it
-    # starts the NWK as a router (`nlme_start_router`). All three are required:
-    # the role tag alone would not prove the parent server code was retained.
+    # The device is monomorphized for `zigbee_runtime::role::Router` over the MAC's
+    # parent role, it links the child-serving path (association/orphan commands,
+    # the Update-Device after a child join or rejoin, child removal), and it
+    # starts the NWK as a router (`nlme_start_router`). All are required: the role
+    # tag alone would not prove the parent server code was retained. The set is
+    # the one the core's TB-04 router image links; child-rejoin handling itself
+    # is inlined into its only caller there and here.
     local present_all=(
         "zigbee_runtime::role::Router"
         "zigbee_runtime::child_store::ChildTableJournal"
-        "handle_child_rejoin_request"
+        "zigbee_mac::soft_mac::parent::Parent<8, 8, 0>"
+        "::handle_parent_command"
+        "::queue_pending_child_update"
+        "::service_pending_child_removal"
         "zigbee_nwk::NwkLayer"
     )
     local missing=""
@@ -182,6 +190,54 @@ verify_symbols() {
     echo "symbol-gate OK (EXPERIMENTAL, not hardware-proven): hardware AES and durable ChildTableJournal present; software AES and RamChildTableStore absent; parent Router path present; ED-timeout client + EndDevice/RelayRouter roles absent"
 }
 
+# The SRAM-resident flash command routines run while the MSPI bus is busy
+# programming/erasing, when XIP fetches from .text (>= 0x8000) would hang or
+# return garbage. Fail the build if any `tlsr8258_hal::flash::` function in
+# .ram_code branches outside .ram_code or uses an indirect branch other than a
+# plain `tjex lr` return. Same check as zigbee-rs's tools/tlsr8258-firmware.sh.
+verify_ram_flash_calls() {
+    local report
+    report=$("$LLVM_OBJDUMP" -d -C --no-show-raw-insn -j .ram_code "$1" | awk '
+        /^[0-9a-f]+ <.*>:$/ { fn = $0; in_flash = (fn ~ /tlsr8258_hal::flash::/); next }
+        !in_flash { next }
+        /\ttj[a-z]*\t0x[0-9a-f]+/ {
+            match($0, /\ttj[a-z]*\t0x[0-9a-f]+/)
+            target = substr($0, RSTART, RLENGTH); sub(/.*0x0*/, "", target)
+            if (length(target) > 4 || (length(target) == 4 && substr(target, 1, 1) >= "8"))
+                print fn " -> " $0
+            next
+        }
+        /\ttjex\t/ && !/\ttjex\tlr/ { print fn " indirect: " $0 }
+    ')
+    if [[ -n "$report" ]]; then
+        printf 'layout-check FAIL: SRAM flash routine leaves .ram_code:\n%s\n' "$report" >&2
+        exit 1
+    fi
+}
+
+# Static stack gate of the pinned zigbee-rs core over this ELF. The tool comes
+# from the core checkout Cargo already fetched, so it always matches the pinned
+# revision. Heuristic direct-call bound; only a stack-paint run on hardware is
+# runtime evidence.
+verify_stack() {
+    local elf="$1" crate_dir="$2" tool
+    tool="$("$CARGO_BIN" metadata --format-version 1 --locked \
+        --manifest-path "$crate_dir/Cargo.toml" | python3 -c '
+import json, pathlib, sys
+packages = json.load(sys.stdin)["packages"]
+hal = next(p for p in packages if p["name"] == "tlsr8258-hal")
+print(pathlib.Path(hal["manifest_path"]).parent.parent / "tools/tlsr8258-stack-report.py")')"
+    require_file "$tool" "zigbee-rs stack report tool"
+    if ! TC32_TOOLCHAIN="$TC32_TOOLCHAIN" python3 "$tool" "$elf" \
+        --objdump "$LLVM_OBJDUMP" --compact --check \
+        @"$ROOT_DIR/scripts/tlsr8258-stack-gate.args" >"${elf}.stack.txt" 2>&1; then
+        tail -n 40 "${elf}.stack.txt" >&2
+        echo "stack-gate FAIL: full report in ${elf}.stack.txt" >&2
+        exit 1
+    fi
+    echo "stack-gate OK (static bound, not measured on hardware): report in ${elf}.stack.txt"
+}
+
 verify_layout() {
     local elf="$1"
     local bin="$2"
@@ -190,15 +246,18 @@ verify_layout() {
     local json_out="$5"
     local ramcode_start=0 ramcode_end=0 ramcode_aligned=0
     local ictag_start=0 ictag_end=0 icache_data_end=0
-    local sdata=0 ebss=0 svc_bottom=0
+    local sdata=0 ebss=0 svc_bottom=0 svc_top=0 irq_bottom=0 irq_top=0
+    local svc_guard_start=0 svc_guard_end=0
     local rf_dma_start=0 rf_dma_end=0
     local rf_rx_buf=0 rf_tx_buf=0 rf_ack_tx_buf=0
+    local aps_nv_start=0 aps_nv_end=0
+    local gp_nv_start=0 gp_nv_end=0
     local child_nv_start=0 child_nv_end=0
     local app_nv_start=0 app_nv_end=0
     local security_nv_start=0 security_nv_end=0
     local factory_data_start=0 factory_data_end=0
     local flash_capacity=0
-    local candidate_energy_start=0 candidate_energy_end=0
+    local stock_protected_start=0 stock_protected_end=0
     local value name
 
     while read -r value _ name; do
@@ -212,11 +271,20 @@ verify_layout() {
             _sdata) sdata=$((16#$value)) ;;
             _ebss) ebss=$((16#$value)) ;;
             _svc_stack_bottom) svc_bottom=$((16#$value)) ;;
+            _svc_stack_top) svc_top=$((16#$value)) ;;
+            _svc_stack_guard_start) svc_guard_start=$((16#$value)) ;;
+            _svc_stack_guard_end) svc_guard_end=$((16#$value)) ;;
+            _irq_stack_bottom) irq_bottom=$((16#$value)) ;;
+            _irq_stack_top) irq_top=$((16#$value)) ;;
             _rf_dma_start_) rf_dma_start=$((16#$value)) ;;
             _rf_dma_end_) rf_dma_end=$((16#$value)) ;;
             *RF_RX_BUF) rf_rx_buf=$((16#$value)) ;;
             *RF_TX_BUF) rf_tx_buf=$((16#$value)) ;;
             *RF_ACK_TX_BUF) rf_ack_tx_buf=$((16#$value)) ;;
+            _aps_nv_start_) aps_nv_start=$((16#$value)) ;;
+            _aps_nv_end_) aps_nv_end=$((16#$value)) ;;
+            _gp_nv_start_) gp_nv_start=$((16#$value)) ;;
+            _gp_nv_end_) gp_nv_end=$((16#$value)) ;;
             _child_nv_start_) child_nv_start=$((16#$value)) ;;
             _child_nv_end_) child_nv_end=$((16#$value)) ;;
             _app_nv_start_) app_nv_start=$((16#$value)) ;;
@@ -226,8 +294,8 @@ verify_layout() {
             _factory_data_start_) factory_data_start=$((16#$value)) ;;
             _factory_data_end_) factory_data_end=$((16#$value)) ;;
             _flash_capacity_) flash_capacity=$((16#$value)) ;;
-            _candidate_energy_start_) candidate_energy_start=$((16#$value)) ;;
-            _candidate_energy_end_) candidate_energy_end=$((16#$value)) ;;
+            _stock_protected_start_) stock_protected_start=$((16#$value)) ;;
+            _stock_protected_end_) stock_protected_end=$((16#$value)) ;;
         esac
     done < <("$LLVM_NM" "$elf")
 
@@ -238,9 +306,17 @@ verify_layout() {
             "$ramcode_end" >&2
         exit 1
     fi
-    if (( ebss > svc_bottom )); then
-        printf 'layout-check FAIL: .bss ends at 0x%X, stack starts at 0x%X\n' \
-            "$ebss" "$svc_bottom" >&2
+    verify_ram_flash_calls "$elf"
+    # Same stack layout and margin as the zigbee-rs TB-04 router: 20 KiB SVC
+    # stack, a 64-byte guard directly below it, and at least 4 KiB of unused RAM
+    # between every static/DMA byte and the guard. The gap is margin, not stack.
+    if (( svc_bottom != 0x84AC00 || svc_top != 0x84FC00 ||
+          irq_bottom != 0x84FC00 || irq_top != 0x850000 ||
+          svc_guard_end != svc_bottom || svc_guard_end - svc_guard_start != 64 ||
+          svc_guard_start - rf_dma_end < 0x1000 || svc_guard_start - ebss < 0x1000 )); then
+        printf 'layout-check FAIL: svc=[0x%X..0x%X) guard=[0x%X..0x%X) irq=[0x%X..0x%X) rf_dma_end=0x%X bss_end=0x%X\n' \
+            "$svc_bottom" "$svc_top" "$svc_guard_start" "$svc_guard_end" \
+            "$irq_bottom" "$irq_top" "$rf_dma_end" "$ebss" >&2
         exit 1
     fi
     if (( rf_dma_start < icache_data_end || rf_dma_end > svc_bottom )); then
@@ -286,7 +362,7 @@ verify_layout() {
         exit 1
     fi
     if ! "$LLVM_NM" -C "$elf" | awk '
-        /zigbee_mac::telink::imp::TelinkMac/ { found = 1 }
+        /zigbee_mac::telink::radio_phy::TelinkRadioPhy/ { found = 1 }
         END { exit(found ? 0 : 1) }
     '; then
         echo "layout-check FAIL: firmware does not link the reusable Telink MAC" >&2
@@ -303,35 +379,22 @@ verify_layout() {
     # Product-owned flash partitions (this script's addition over
     # zigbee-rs's tools/tlsr8258-firmware.sh, extended here for this product
     # family's child-table, application, and security journals.
-    if (( child_nv_start == 0 || child_nv_end == 0 || app_nv_start == 0 || app_nv_end == 0 || security_nv_start == 0 || security_nv_end == 0 )); then
-        echo "layout-check FAIL: linker script did not export child/app/security NV symbols" >&2
-        exit 1
-    fi
-    if (( child_nv_start != 0x70000 || child_nv_end != 0x72000 )); then
-        printf 'layout-check FAIL: child-table journal is [0x%X..0x%X), expected [0x70000..0x72000)\n' \
-            "$child_nv_start" "$child_nv_end" >&2
-        exit 1
-    fi
-    if (( app_nv_start != 0x72000 || app_nv_end != 0x74000 )); then
-        printf 'layout-check FAIL: application-NV is [0x%X..0x%X), expected [0x72000..0x74000)\n' \
-            "$app_nv_start" "$app_nv_end" >&2
-        exit 1
-    fi
-    if (( security_nv_start != 0x74000 || security_nv_end != 0x76000 )); then
-        printf 'layout-check FAIL: security journal is [0x%X..0x%X), expected [0x74000..0x76000)\n' \
-            "$security_nv_start" "$security_nv_end" >&2
-        exit 1
-    fi
-    if (( child_nv_end != app_nv_start )); then
-        printf 'layout-check FAIL: child-table journal ends at 0x%X, application-NV starts at 0x%X\n' \
-            "$child_nv_end" "$app_nv_start" >&2
-        exit 1
-    fi
-    if (( app_nv_end != security_nv_start )); then
-        printf 'layout-check FAIL: application-NV [..0x%X) does not end where the security journal [0x%X..) begins\n' \
-            "$app_nv_end" "$security_nv_start" >&2
-        exit 1
-    fi
+    # Five adjacent two-sector journals directly above the image.
+    local journal journal_start journal_end expected_start=$((0x6C000))
+    while read -r journal journal_start journal_end; do
+        if (( journal_start != expected_start || journal_end != expected_start + 0x2000 )); then
+            printf 'layout-check FAIL: %s journal is [0x%X..0x%X), expected [0x%X..0x%X)\n' \
+                "$journal" "$journal_start" "$journal_end" \
+                "$expected_start" "$((expected_start + 0x2000))" >&2
+            exit 1
+        fi
+        expected_start=$((expected_start + 0x2000))
+    done < <(printf '%s %d %d\n' \
+        aps "$aps_nv_start" "$aps_nv_end" \
+        gp "$gp_nv_start" "$gp_nv_end" \
+        child "$child_nv_start" "$child_nv_end" \
+        app "$app_nv_start" "$app_nv_end" \
+        security "$security_nv_start" "$security_nv_end")
     if (( security_nv_end > factory_data_start )); then
         printf 'layout-check FAIL: security journal ends at 0x%X, after factory data starts at 0x%X\n' \
             "$security_nv_end" "$factory_data_start" >&2
@@ -342,33 +405,35 @@ verify_layout() {
             "$factory_data_end" "$flash_capacity" >&2
         exit 1
     fi
-    if [[ "$layout" == "1m" ]]; then
-        if (( candidate_energy_start == 0 || candidate_energy_end == 0 )); then
-            echo "layout-check FAIL: 1m layout must export the disabled _candidate_energy_* symbols" >&2
-            exit 1
-        fi
-        if (( candidate_energy_start < security_nv_end || candidate_energy_end > factory_data_start )); then
-            echo "layout-check FAIL: candidate energy region is not disjoint from security journal/factory data" >&2
-            exit 1
-        fi
+    # Stock network storage, bootloader marker, pin configuration and factory
+    # credentials of 1 MiB parts must stay outside every product partition.
+    if [[ "$layout" == "1m" ]] && (( stock_protected_start != 0xD8000 ||
+          stock_protected_end != factory_data_start ||
+          stock_protected_start < security_nv_end )); then
+        printf 'layout-check FAIL: stock records are [0x%X..0x%X), expected [0xD8000..0xFE000)\n' \
+            "$stock_protected_start" "$stock_protected_end" >&2
+        exit 1
     fi
 
     local size
     size=$(wc -c < "$bin" | tr -d ' ')
-    if (( size >= child_nv_start )); then
-        printf 'layout-check FAIL: image is %d bytes, must end before child-table journal at 0x%X\n' \
-            "$size" "$child_nv_start" >&2
+    if (( size >= aps_nv_start )); then
+        printf 'layout-check FAIL: image is %d bytes, must end before the APS-table journal at 0x%X\n' \
+            "$size" "$aps_nv_start" >&2
         exit 1
     fi
 
-    printf 'layout-check OK (EXPERIMENTAL, not hardware-proven): image=%d B child_nv=[0x%X..0x%X) app_nv=[0x%X..0x%X) security_nv=[0x%X..0x%X) factory_data=[0x%X..0x%X) capacity=0x%X ram_code=%d B rf_dma=[0x%X..0x%X) (rx=0x%X tx=0x%X ack=0x%X)\n' \
-        "$size" "$child_nv_start" "$child_nv_end" "$app_nv_start" "$app_nv_end" "$security_nv_start" "$security_nv_end" \
-        "$factory_data_start" "$factory_data_end" "$flash_capacity" \
-        "$((ramcode_end - ramcode_start))" "$rf_dma_start" "$rf_dma_end" \
-        "$rf_rx_buf" "$rf_tx_buf" "$rf_ack_tx_buf"
+    # Static RAM: RAM-code backing, instruction cache, data, bss and DMA. Spare
+    # is what is left above the mandatory 4 KiB gap.
+    local static_ram=$((rf_dma_end - 0x840000))
+    local spare_ram=$((svc_guard_start - 0x1000 - rf_dma_end))
+    printf 'layout-check OK (EXPERIMENTAL, not hardware-proven): image=%d B journals=[0x%X..0x%X) factory_data=[0x%X..0x%X) capacity=0x%X ram_code=%d B static_ram=%d B spare_ram=%d B svc_stack=%d B rf_dma=[0x%X..0x%X)\n' \
+        "$size" "$aps_nv_start" "$security_nv_end" "$factory_data_start" "$factory_data_end" \
+        "$flash_capacity" "$((ramcode_end - ramcode_start))" "$static_ram" "$spare_ram" \
+        "$((svc_top - svc_bottom))" "$rf_dma_start" "$rf_dma_end"
 
     # Machine-readable size/budget artifact. The image budget is the start of
-    # the product-owned child-table partition: the `.bin` must always fit
+    # the first product journal: the `.bin` must always fit
     # strictly below it (already hard-failed above), so `headroom_bytes` is the
     # remaining flash before the image would collide with persistent state.
     # This is EXPERIMENTAL metadata for CI trend tracking, never a hardware
@@ -376,7 +441,7 @@ verify_layout() {
     if [[ -n "$json_out" ]]; then
         local sha
         sha="$(sha256_of "$bin")"
-        local headroom=$((child_nv_start - size))
+        local headroom=$((aps_nv_start - size))
         cat >"$json_out" <<EOF
 {
   "experimental": true,
@@ -384,19 +449,24 @@ verify_layout() {
   "product": "$feature",
   "layout": "$layout",
   "image_bytes": $size,
-  "budget_bytes": $child_nv_start,
+  "budget_bytes": $aps_nv_start,
   "headroom_bytes": $headroom,
+  "aps_nv": ["0x$(printf '%X' "$aps_nv_start")", "0x$(printf '%X' "$aps_nv_end")"],
+  "gp_nv": ["0x$(printf '%X' "$gp_nv_start")", "0x$(printf '%X' "$gp_nv_end")"],
   "child_nv": ["0x$(printf '%X' "$child_nv_start")", "0x$(printf '%X' "$child_nv_end")"],
   "app_nv_start": "0x$(printf '%X' "$app_nv_start")",
   "security_nv": ["0x$(printf '%X' "$security_nv_start")", "0x$(printf '%X' "$security_nv_end")"],
   "factory_data": ["0x$(printf '%X' "$factory_data_start")", "0x$(printf '%X' "$factory_data_end")"],
   "flash_capacity": "0x$(printf '%X' "$flash_capacity")",
   "ram_code_bytes": $((ramcode_end - ramcode_start)),
+  "static_ram_bytes": $static_ram,
+  "spare_ram_bytes": $spare_ram,
+  "svc_stack_bytes": $((svc_top - svc_bottom)),
   "sha256": "$sha"
 }
 EOF
         printf 'size-json written: %s (image=%d B budget=%d B headroom=%d B sha256=%s)\n' \
-            "$json_out" "$size" "$child_nv_start" "$headroom" "$sha"
+            "$json_out" "$size" "$aps_nv_start" "$headroom" "$sha"
     fi
 }
 
@@ -449,9 +519,11 @@ case "$command" in
         )
         require_file "$LLVM_OBJCOPY" "llvm-objcopy"
         require_file "$LLVM_NM" "llvm-nm"
+        require_file "$LLVM_OBJDUMP" "llvm-objdump"
         "$LLVM_OBJCOPY" -O binary "$elf" "$bin"
         verify_layout "$elf" "$bin" "$link_layout" "$product_feature" "$size_json"
         verify_symbols "$elf"
+        verify_stack "$elf" "$crate_dir"
         echo "$bin"
         ;;
     *)

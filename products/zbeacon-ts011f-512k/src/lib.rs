@@ -1,10 +1,9 @@
 #![no_std]
 
-#[cfg(target_arch = "tc32")]
-pub mod storage;
-
 use bl0937::{Calibration, Scale, SelPolarity};
-use zigbee_plug_core::ProtectionConfig;
+/// The fitted board of this product.
+pub use tlsr8258_zbeacon_ts011f_bl0937 as board;
+use zigbee_plug_core::{ProtectionConfig, RATED_CURRENT_MA};
 use zigbee_plug_hardware::{Evidence, ProductProfile, TLSR8258_512K_LAYOUT};
 
 const fn scale(numerator: u64, denominator: u64) -> Scale {
@@ -41,6 +40,10 @@ const fn stock_bl0937_calibration() -> Calibration {
 
 pub const BL0937_CALIBRATION: Calibration = stock_bl0937_calibration();
 
+pub const fn bl0937_calibration() -> Calibration {
+    BL0937_CALIBRATION
+}
+
 // Static analysis of the stock SEL pipeline shows HIGH selecting voltage and
 // LOW selecting current. Hardware validation remains required before treating
 // metering as production-calibrated.
@@ -49,26 +52,30 @@ pub const BL0937_SEL_POLARITY: SelPolarity = SelPolarity::HighIsVoltage;
 pub const PROTECTION_CONFIG: ProtectionConfig = ProtectionConfig {
     min_voltage_mv: 75_000,
     max_voltage_mv: 270_000,
-    max_current_ma: 20_500,
+    // The stock record allows 20.5 A, above the 16 A rating of the plug.
+    max_current_ma: RATED_CURRENT_MA,
     // The recovered stock record and trip paths contain no power threshold.
     max_power_mw: 0,
     // Thresholds are stock-derived; timing remains the conservative Rust
     // policy until the stock debounce interval is recovered.
     trip_delay_ms: 5_000,
-    auto_restart_voltage: false,
-    restart_delay_ms: 30_000,
 };
 
 pub const PRODUCT: ProductProfile = ProductProfile {
     slug: "zbeacon-ts011f-512k",
+    model: "TS011F-Zbeacon",
     stock_manufacturer: Some("Zbeacon"),
     stock_model: "TS011F",
     flash: TLSR8258_512K_LAYOUT,
     stock_ota: None,
     evidence: Evidence::PinMapOnly,
+    disabled: Some(
+        "the BL0937 pulse capture loses edges, and the security journal at 0x74000 would overwrite the stock calibration at 0x74208",
+    ),
 };
 
 const _: () = assert!(PRODUCT.validate().is_ok());
+const _: () = assert!(PROTECTION_CONFIG.is_within_rating());
 
 #[cfg(test)]
 mod tests {
@@ -100,9 +107,7 @@ mod tests {
     fn stock_protection_thresholds_are_product_specific() {
         assert_eq!(PROTECTION_CONFIG.min_voltage_mv, 75_000);
         assert_eq!(PROTECTION_CONFIG.max_voltage_mv, 270_000);
-        assert_eq!(PROTECTION_CONFIG.max_current_ma, 20_500);
+        assert_eq!(PROTECTION_CONFIG.max_current_ma, 16_000);
         assert_eq!(PROTECTION_CONFIG.max_power_mw, 0);
-        let auto_restart_voltage = PROTECTION_CONFIG.auto_restart_voltage;
-        assert!(!auto_restart_voltage);
     }
 }

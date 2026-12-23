@@ -1,12 +1,11 @@
 //! Cross-platform smart-plug lifecycle over statically selected network roles.
 //!
-//! This crate owns the product-family behavior shared by the BL0942 and
-//! BL0937 firmware compositions: local relay reconciliation, protection
-//! vetoes, meter servicing, button commissioning requests, factory-reset
-//! ordering, the 100 ms On/Off tick, and wear-bounded application-state
-//! checkpoints. Board GPIO, Timer1, meter
-//! acquisition, flash construction, and product identity remain in the
-//! composition root.
+//! This crate owns the Zigbee side of a plug: the OnOff attribute and the
+//! relay, meter values in the clusters, factory-reset ordering, and the 100 ms
+//! On/Off tick. Relay, protection, button and stored state are
+//! `zigbee_plug_controller::ControlService`, which the platform's interrupt
+//! runs. Board GPIO, timers, meter acquisition, flash construction, and
+//! product identity remain in the composition root.
 //!
 //! With the `router` feature, `PlugRouterApp` retains the child-capable parent
 //! frontend used by the Telink products. [`AlwaysOnEndDevicePlugApp`] selects a conformant
@@ -17,20 +16,16 @@
 
 mod app;
 mod capabilities;
+#[cfg(feature = "green-power")]
+mod green_power;
 mod meter;
-mod persistence;
 mod status;
 
 #[cfg(feature = "router")]
 pub use app::PlugRouterApp;
-pub use app::{
-    AlwaysOnEndDevicePlugApp, CommissioningRequestOutcome, PlugRouterError, PlugStepOutcome,
-};
-pub use capabilities::{LocalControl, LocalRelaySelection, PlugClock, RelayCommand};
-pub use meter::{
-    MeterFault, MeterHealthPolicy, MeterSafetyState, MeterService, MeterServiceOutcome,
-};
-pub use persistence::{
-    APP_STATE_CHECKPOINT_INTERVAL_MS, AppStateCheckpoint, AppStateRestore, CheckpointOutcome,
-};
+pub use app::{AlwaysOnEndDevicePlugApp, PlugRouterError, PlugStepOutcome};
+pub use capabilities::{LocalControl, PlugClock};
+#[cfg(feature = "green-power")]
+pub use green_power::declare_green_power_endpoint;
+pub use meter::MeterService;
 pub use status::{PlugStatus, network_status_for_router};

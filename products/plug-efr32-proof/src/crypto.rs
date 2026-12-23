@@ -1,7 +1,7 @@
 //! Explicit AES provider gate for the EFR32 proof.
 //!
-//! `Efr32s2Mac` currently keeps `ForwardAesProvider`'s RustCrypto software
-//! implementation. The startup KAT below proves that selected provider's
+//! The EFR32MG21 `Efr32s2RadioPhy` still uses `ForwardAesProvider`'s RustCrypto
+//! software implementation. The startup KAT below proves that selected provider's
 //! AES-128 forward primitive; it does not claim use or validation of the
 //! EFR32 Secure Element/CRYPTO hardware.
 

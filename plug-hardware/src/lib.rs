@@ -85,14 +85,22 @@ impl FlashRegion {
     }
 }
 
+/// Product flash partitions, in ascending address order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlashLayout {
     pub capacity: u32,
     pub firmware: FlashRegion,
+    /// APS bindings, groups and application link keys. Without it a power cut
+    /// loses direct bindings and groups; reports then go to the coordinator.
+    pub aps_table_journal: FlashRegion,
+    /// Green Power Proxy Table.
+    pub gp_proxy_journal: FlashRegion,
     pub child_table_journal: FlashRegion,
     pub application_nv: FlashRegion,
     pub security_journal: FlashRegion,
-    pub candidate_energy_journal: Option<FlashRegion>,
+    /// Stock network storage, bootloader marker, pin configuration and
+    /// per-device factory records. Never written; no accessor exists.
+    pub stock_protected: Option<FlashRegion>,
     pub factory_data: FlashRegion,
 }
 
@@ -107,20 +115,22 @@ impl FlashLayout {
         if self.factory_data.end > self.capacity {
             return Err(LayoutError::OutsideFlash);
         }
-        if self.firmware.end > self.child_table_journal.start
+        if self.firmware.end > self.aps_table_journal.start
+            || self.aps_table_journal.end > self.gp_proxy_journal.start
+            || self.gp_proxy_journal.end > self.child_table_journal.start
             || self.child_table_journal.end > self.application_nv.start
             || self.application_nv.end > self.security_journal.start
             || self.security_journal.end > self.factory_data.start
         {
             return Err(LayoutError::RegionOverlap);
         }
-        let energy_overlaps = match self.candidate_energy_journal {
-            Some(energy) => {
-                energy.start < self.security_journal.end || energy.end > self.factory_data.start
+        let stock_overlaps = match self.stock_protected {
+            Some(stock) => {
+                stock.start < self.security_journal.end || stock.end > self.factory_data.start
             }
             None => false,
         };
-        if energy_overlaps {
+        if stock_overlaps {
             return Err(LayoutError::RegionOverlap);
         }
         Ok(())
@@ -129,21 +139,25 @@ impl FlashLayout {
 
 pub const TLSR8258_512K_LAYOUT: FlashLayout = FlashLayout {
     capacity: 0x0008_0000,
-    firmware: FlashRegion::new(0x0000_0000, 0x0007_0000),
+    firmware: FlashRegion::new(0x0000_0000, 0x0006_C000),
+    aps_table_journal: FlashRegion::new(0x0006_C000, 0x0006_E000),
+    gp_proxy_journal: FlashRegion::new(0x0006_E000, 0x0007_0000),
     child_table_journal: FlashRegion::new(0x0007_0000, 0x0007_2000),
     application_nv: FlashRegion::new(0x0007_2000, 0x0007_4000),
     security_journal: FlashRegion::new(0x0007_4000, 0x0007_6000),
-    candidate_energy_journal: None,
+    stock_protected: None,
     factory_data: FlashRegion::new(0x0007_6000, 0x0007_8000),
 };
 
 pub const TLSR8258_1M_LAYOUT: FlashLayout = FlashLayout {
     capacity: 0x0010_0000,
-    firmware: FlashRegion::new(0x0000_0000, 0x0007_0000),
+    firmware: FlashRegion::new(0x0000_0000, 0x0006_C000),
+    aps_table_journal: FlashRegion::new(0x0006_C000, 0x0006_E000),
+    gp_proxy_journal: FlashRegion::new(0x0006_E000, 0x0007_0000),
     child_table_journal: FlashRegion::new(0x0007_0000, 0x0007_2000),
     application_nv: FlashRegion::new(0x0007_2000, 0x0007_4000),
     security_journal: FlashRegion::new(0x0007_4000, 0x0007_6000),
-    candidate_energy_journal: Some(FlashRegion::new(0x0009_6000, 0x000F_C000)),
+    stock_protected: Some(FlashRegion::new(0x000D_8000, 0x000F_E000)),
     factory_data: FlashRegion::new(0x000F_E000, 0x0010_0000),
 };
 
@@ -160,14 +174,26 @@ pub enum Evidence {
     PinMapOnly,
 }
 
+/// Manufacturer name in the Basic cluster of every product.
+pub const MANUFACTURER: &str = "Zigbee-RS";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProductProfile {
     pub slug: &'static str,
+    /// Model identifier this firmware reports, with [`MANUFACTURER`].
+    ///
+    /// Not the stock pair: hubs match that to Tuya's own attributes, for
+    /// example `0x8002` instead of the standard `StartUpOnOff`, and show
+    /// functions this firmware does not have.
+    pub model: &'static str,
+    /// What the stock firmware reports, to recognise the hardware.
     pub stock_manufacturer: Option<&'static str>,
     pub stock_model: &'static str,
     pub flash: FlashLayout,
     pub stock_ota: Option<StockOtaFingerprint>,
     pub evidence: Evidence,
+    /// Why no image may be built for this product, if so.
+    pub disabled: Option<&'static str>,
 }
 
 impl ProductProfile {
@@ -182,21 +208,32 @@ mod tests {
 
     #[test]
     fn known_layouts_are_non_overlapping() {
-        assert_eq!(TLSR8258_512K_LAYOUT.validate(), Ok(()));
-        assert_eq!(TLSR8258_1M_LAYOUT.validate(), Ok(()));
-        assert_eq!(TLSR8258_512K_LAYOUT.child_table_journal.size(), 0x2000);
-        assert_eq!(TLSR8258_1M_LAYOUT.child_table_journal.size(), 0x2000);
-        assert_eq!(
-            TLSR8258_512K_LAYOUT.child_table_journal.end,
-            TLSR8258_512K_LAYOUT.application_nv.start
-        );
-        assert_eq!(
-            TLSR8258_1M_LAYOUT.child_table_journal.end,
-            TLSR8258_1M_LAYOUT.application_nv.start
-        );
-        assert_eq!(
-            TLSR8258_1M_LAYOUT.candidate_energy_journal.unwrap().size(),
-            0x66000
-        );
+        for layout in [TLSR8258_512K_LAYOUT, TLSR8258_1M_LAYOUT] {
+            assert_eq!(layout.validate(), Ok(()));
+            let journals = [
+                layout.aps_table_journal,
+                layout.gp_proxy_journal,
+                layout.child_table_journal,
+                layout.application_nv,
+                layout.security_journal,
+            ];
+            assert_eq!(layout.firmware.end, journals[0].start);
+            for pair in journals.windows(2) {
+                assert_eq!(pair[0].end, pair[1].start);
+            }
+            assert!(journals.iter().all(|journal| journal.size() == 0x2000));
+        }
+    }
+
+    #[test]
+    fn stock_records_on_1m_parts_are_never_product_storage() {
+        let stock = TLSR8258_1M_LAYOUT.stock_protected.unwrap();
+        // Bootloader marker, pin configuration, per-device record, credentials.
+        for sector in [0x0F_7000, 0x0F_8000, 0x0F_9000, 0x0F_B000] {
+            assert!(stock.start <= sector && sector < stock.end);
+        }
+        let mut overlapping = TLSR8258_1M_LAYOUT;
+        overlapping.security_journal = FlashRegion::new(0x0F_7000, 0x0F_9000);
+        assert_eq!(overlapping.validate(), Err(LayoutError::RegionOverlap));
     }
 }
