@@ -335,7 +335,7 @@ impl LocalControl for TlsrLocalControl {
 /// refusing, the interrupt stops feeding the watchdog, as for any main loop
 /// that does not come back.
 pub fn stop() -> ! {
-    TlsrLocalControl.with_control(|control, now_ms| control.open(now_ms));
+    TlsrLocalControl.with_control(|control, now_ms| control.shut_down(now_ms));
     while !with_state(|control, _| control.service.is_secured()) {}
     enter_fault()
 }

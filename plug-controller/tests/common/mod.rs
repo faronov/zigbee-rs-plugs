@@ -216,7 +216,7 @@ pub struct Plug {
     pub main_state: MainLoopState,
     pub mark: [u8; 2],
     pub outputs: Outputs,
-    pressed: bool,
+    pub pressed: bool,
 }
 
 /// What a plug leaves for its next life.

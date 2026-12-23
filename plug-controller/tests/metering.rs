@@ -27,6 +27,8 @@ enum Defect {
     None,
     /// RMS current and power read zero; the fast current and the counter live.
     DeadCurrent,
+    /// RMS current and power read a quarter.
+    LowCurrent,
     /// The fast current reads 20 A without a load.
     StuckFastCurrent,
     /// No register changes any more.
@@ -49,6 +51,8 @@ struct Chip {
     step: u32,
     /// The RMS and power registers cover 400 ms of the chip's own clock.
     steps_per_window: u32,
+    /// Where these windows lie, relative to the requests.
+    window_phase: u32,
     squares: (f64, f64),
     products: f64,
     rectified: f64,
@@ -68,6 +72,7 @@ impl Chip {
             defect: Defect::None,
             step: 0,
             steps_per_window: 800,
+            window_phase: 0,
             squares: (0.0, 0.0),
             products: 0.0,
             rectified: 0.0,
@@ -104,7 +109,7 @@ impl Chip {
                     self.rectified / f64::from(STEPS_PER_CYCLE) * PI / (2.0 * SQRT_2);
                 self.rectified = 0.0;
             }
-            if self.step.is_multiple_of(self.steps_per_window) {
+            if (self.step + self.window_phase).is_multiple_of(self.steps_per_window) {
                 let steps = f64::from(self.steps_per_window);
                 self.registers.volts = (self.squares.0 / steps).sqrt();
                 self.registers.amps = (self.squares.1 / steps).sqrt();
@@ -132,6 +137,7 @@ impl Chip {
         let mut shown = self.registers;
         match self.defect {
             Defect::DeadCurrent => (shown.amps, shown.watts) = (0.0, 0.0),
+            Defect::LowCurrent => (shown.amps, shown.watts) = (shown.amps / 4.0, shown.watts / 4.0),
             Defect::StuckFastCurrent => shown.fast_amps = 20.0,
             Defect::None | Defect::Frozen => {}
         }
@@ -292,7 +298,7 @@ fn a_burst_controlled_heater_stays_on() {
 /// frame: every frame could show a current that has just begun.
 #[test]
 fn a_heater_in_step_with_the_requests_stays_on() {
-    for period_ms in [130, 200, 250, 480, 500, 610, 740, 870, 1_000] {
+    for period_ms in [130, 200, 250, 400, 480, 500, 610, 740, 870, 1_000] {
         for on_ms in [20, 60, 100, 200, 400] {
             if on_ms < period_ms {
                 stays_on(
@@ -309,6 +315,37 @@ fn a_heater_in_step_with_the_requests_stays_on() {
     stays_on("drifting", 2_600, 1, 1, |_| {
         pulsed(8.7, 1_000.4, 200.0, 0.0)
     });
+}
+
+/// One mains cycle of 15 A every two seconds or so. Whether the RMS window that
+/// contains it has ended when the frame is read depends on both phases.
+#[test]
+fn single_cycles_far_apart_stay_on_at_every_window_phase() {
+    // Two that once tripped, after 60 s and 13 s.
+    for (period_ms, phase_ms, steps_per_window, window_phase) in
+        [(1_900.0, 1_160.0, 760, 0), (2_400.0, 1_760.0, 800, 280)]
+    {
+        let mut bench = Bench::new(pulsed(15.0, period_ms, 20.0, phase_ms));
+        bench.chip.steps_per_window = steps_per_window;
+        bench.chip.window_phase = window_phase;
+        bench.switch_on();
+        bench.run(4_000);
+        assert_eq!(bench.opens_within(90_000), None, "{period_ms}");
+    }
+    for period_ms in [1_900, 2_400] {
+        for phase_ms in (0..period_ms).step_by(50) {
+            for window_phase in (0..800).step_by(100) {
+                let load = pulsed(15.0, f64::from(period_ms), 20.0, f64::from(phase_ms));
+                let mut bench = Bench::new(load);
+                bench.chip.window_phase = window_phase;
+                bench.switch_on();
+                bench.run(4_000);
+                assert!(bench.chip.relay_on);
+                let opened = bench.opens_within(30_000);
+                assert_eq!(opened, None, "{period_ms} {phase_ms} {window_phase}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -370,6 +407,16 @@ fn a_dead_current_channel_opens_the_relay_with_the_fifth_frame() {
         assert_eq!(fault, Some(Fault::MeterImplausible));
         assert!(after_ms <= 3_800, "{after_ms} ms");
     }
+}
+
+#[test]
+fn a_current_channel_that_reads_too_low_is_found_at_a_steady_load() {
+    let mut bench = Bench::on(Box::new(|t_ms| 14.0 * sine(t_ms)));
+    bench.run(5_000);
+    bench.chip.defect = Defect::LowCurrent;
+    let (after_ms, fault) = bench.opens_within(10_000).unwrap();
+    assert_eq!(fault, Some(Fault::MeterImplausible));
+    assert!(after_ms <= 4_000, "{after_ms} ms");
 }
 
 /// The current channel fails behind a load that a thermostat switches. A frame

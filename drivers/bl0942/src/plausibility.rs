@@ -43,11 +43,15 @@ const STATUS_NO_LOAD: u8 = 1 << 1;
 /// fast RMS section).
 const FAST_PER_MILLE: u64 = 363;
 /// The fast current covers one mains cycle, the RMS current 400 ms. It may be
-/// this many times higher, plus the offset, before a frame counts.
+/// this many times higher, plus the offset, before a frame counts as odd.
 const FAST_FACTOR: u64 = 2;
 const FAST_OFFSET_MA: u64 = 2_000;
-/// Such frames, without a proof in between that the current channel works, that
-/// mean it is dead.
+/// The part of an odd fast current from which on the RMS current has seen that
+/// load. A single mains cycle in one RMS window gives a fifth, or a sixth if it
+/// is split between two windows.
+const PROOF_DIVISOR: u64 = 8;
+/// Odd frames that mean a broken current channel: in a row, or at any distance
+/// if the RMS current never showed such a load in between.
 pub const FAST_FRAMES: u8 = 5;
 /// Time from a frame with such a fast current to the next request: the length
 /// of one RMS window. The window that contains the odd cycle has just ended
@@ -57,10 +61,6 @@ const FOLLOW_UP_MS: u32 = 400;
 /// by this much from [`REQUEST_INTERVAL_MS`]. A load that takes one mains cycle
 /// in ten would otherwise look the same in every frame.
 const SHIFT_MS: u32 = 130;
-/// The part of the odd fast current that the RMS current has to reach. A single
-/// mains cycle, split between two windows, still reaches a sixth.
-const PROOF_DIVISOR: u32 = 8;
-
 /// No load behind a household socket uses more. A counter that moved faster
 /// was reset or misread.
 const POSSIBLE_MW: u64 = 20_000_000;
@@ -91,12 +91,11 @@ pub enum Verdict {
 pub struct Plausibility {
     previous: Option<(RawFrame, u32)>,
     identical: u8,
-    /// Odd fast currents since the RMS current last proved itself, and the
-    /// newest of them, both on the scale of the fast register.
-    fast_frames: u8,
-    fast_current_ma: u32,
-    /// How many frames in a row, up to the last, showed one.
-    fast_in_a_row: u8,
+    odd_in_a_row: u8,
+    /// Odd frames since the RMS current last proved itself.
+    unproven: u8,
+    /// The newest odd fast current, on the scale of its register.
+    odd_current_ma: u32,
     count_uj: u64,
     /// Counter steps accepted since the start.
     counts: u32,
@@ -107,9 +106,9 @@ impl Plausibility {
         Self {
             previous: None,
             identical: 0,
-            fast_frames: 0,
-            fast_current_ma: 0,
-            fast_in_a_row: 0,
+            odd_in_a_row: 0,
+            unproven: 0,
+            odd_current_ma: 0,
             // One kWh is 3.6e12 microjoules (mW * ms).
             count_uj: 3_600_000_000_000 / calibration.energy_counts_per_kwh as u64,
             counts: 0,
@@ -124,7 +123,7 @@ impl Plausibility {
 
     /// Time from the last request to the next.
     pub const fn request_interval_ms(&self) -> u32 {
-        match self.fast_in_a_row {
+        match self.odd_in_a_row {
             1 => FOLLOW_UP_MS,
             in_a_row @ 2..FAST_FRAMES => REQUEST_INTERVAL_MS - (in_a_row as u32 - 1) * SHIFT_MS,
             _ => REQUEST_INTERVAL_MS,
@@ -141,36 +140,33 @@ impl Plausibility {
             };
             self.count_energy(previous, frame, now_ms.wrapping_sub(at_ms));
         }
-        let fast_differs = fast_current_differs(measurement);
-        if fast_differs {
-            self.fast_in_a_row = self.fast_in_a_row.saturating_add(1);
-            self.fast_frames = self.fast_frames.saturating_add(1);
-            self.fast_current_ma = measurement.fast_current_ma;
+        let odd = fast_current_is_odd(measurement);
+        self.odd_in_a_row = if odd {
+            self.odd_in_a_row.saturating_add(1)
         } else {
-            self.fast_in_a_row = 0;
+            0
+        };
+        if odd {
+            self.odd_current_ma = measurement.fast_current_ma;
+        }
+        if proves(measurement, self.odd_current_ma) || (!odd && self.unproven >= FAST_FRAMES) {
             // Proven, or reported as broken and the load is gone.
-            if self.fast_frames >= FAST_FRAMES || self.current_proves_itself(measurement) {
-                self.fast_frames = 0;
-            }
+            self.unproven = 0;
+        } else if odd {
+            self.unproven = self.unproven.saturating_add(1);
         }
 
-        if fast_differs && self.fast_frames >= FAST_FRAMES {
+        if odd && self.odd_in_a_row.max(self.unproven) >= FAST_FRAMES {
             Verdict::Broken(Implausible::FastCurrent)
         } else if self.identical >= FROZEN_FRAMES - 1 {
             Verdict::Broken(Implausible::Frozen)
         } else if let Some(reason) = contradiction(frame, measurement) {
             Verdict::Contradiction(reason)
-        } else if fast_differs || self.identical >= SUSPECT_FRAMES - 1 {
+        } else if odd || self.identical >= SUSPECT_FRAMES - 1 {
             Verdict::Suspect
         } else {
             Verdict::Sound
         }
-    }
-
-    /// The RMS current shows a load like the one that looked odd.
-    fn current_proves_itself(&self, measurement: Measurement) -> bool {
-        u64::from(measurement.current_ma) * FAST_PER_MILLE * u64::from(PROOF_DIVISOR)
-            >= u64::from(self.fast_current_ma) * 1_000
     }
 
     fn count_energy(&mut self, previous: RawFrame, frame: RawFrame, elapsed_ms: u32) {
@@ -203,9 +199,15 @@ fn contradiction(frame: RawFrame, measurement: Measurement) -> Option<Implausibl
     .then_some(Implausible::PowerAboveApparent)
 }
 
+/// The RMS current shows a load that had this fast current for one cycle.
+fn proves(measurement: Measurement, fast_current_ma: u32) -> bool {
+    u64::from(measurement.current_ma) * FAST_PER_MILLE * PROOF_DIVISOR
+        >= u64::from(fast_current_ma) * 1_000
+}
+
 /// The opposite, a fast current below the RMS current, is normal: a half-wave
 /// or cycle-controlled load draws nothing in some cycles.
-fn fast_current_differs(measurement: Measurement) -> bool {
+fn fast_current_is_odd(measurement: Measurement) -> bool {
     u64::from(measurement.fast_current_ma) * 1_000
         > (u64::from(measurement.current_ma) * FAST_FACTOR + FAST_OFFSET_MA) * FAST_PER_MILLE
 }

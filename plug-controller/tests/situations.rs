@@ -717,6 +717,47 @@ fn an_unverified_closed_record_does_not_outlive_the_error() {
     }
 }
 
+/// The application has ended, and the plug waits for the flash. Nothing closes
+/// the relay any more, and no restart does, whatever was stored and set.
+#[test]
+fn a_stopping_plug_cannot_be_switched_on_again() {
+    for start_up in [
+        StartUp::Off,
+        StartUp::On,
+        StartUp::Toggle,
+        StartUp::Previous,
+    ] {
+        for on in [false, true] {
+            for refused in [0, 1, 20, 100] {
+                let mut plug = Plug::on_for(LONG);
+                plug.set_start_up(start_up);
+                let _ = plug.command(on);
+                plug.run(LONG);
+                plug.main_loop = false;
+                // The button goes down before the error and up after it.
+                plug.pressed = true;
+                plug.run(100);
+                plug.flash.go_wrong(Glitch::Refused, 0, refused);
+                plug.service.shut_down(plug.now_ms);
+                plug.service.secure(plug.now_ms);
+                plug.outputs.relay_on &= plug.service.guard().relay_on();
+                plug.pressed = false;
+                for _ in 0..500 {
+                    plug.interrupt();
+                    assert!(!plug.relay_on(), "{start_up:?} {on} {refused}");
+                    let _ = plug.command(true);
+                }
+                plug.service.finish_reset();
+                plug.press(100);
+                assert!(!plug.relay_on());
+                assert!(plug.service.is_secured());
+                let (relay_on, _) = plug.power_cut().relay_after_start();
+                assert!(!relay_on, "{start_up:?} {on} {refused}");
+            }
+        }
+    }
+}
+
 /// An hour with a suspect reading now and then is not an hour of health.
 #[test]
 fn suspect_readings_do_not_forgive_watchdog_resets() {

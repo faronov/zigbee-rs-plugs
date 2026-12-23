@@ -156,7 +156,7 @@ A frame with a good checksum can still be wrong.
 |---|---|---|
 | Power above voltage times current, or together with the chip's "no load" flag | rejected | third in a row |
 | Mains frequency outside 45 to 65 Hz | rejected | third in a row |
-| Fast current above twice the RMS current plus 2 A | suspect | fifth one, unless the RMS current showed that load in between; within 4 s at a steady load |
+| Fast current above twice the RMS current plus 2 A | suspect | fifth in a row, within 4 s; or the fifth at any distance, if the RMS current never showed that load |
 | Same value in every register as in the frames before | suspect from the third | eighth in a row |
 
 A suspect frame may be true: an inrush looks like that. Its values still count
@@ -268,9 +268,10 @@ retained mark to "not clean" and lets the watchdog restart the chip after 4 s.
 Because of the mark the relay stays open, whatever is stored, and the restart
 stores that before anything else. If the flash refuses, the relay stays open and
 the interrupt keeps trying; the main loop then runs into the same error, and the
-plug restarts until the flash works. If the main loop ends with an error, it first
-waits until the permit is withdrawn, so a power cut during these 4 s does not
-close the relay either. That includes a record that was written but could not be
+plug restarts until the flash works. If the main loop ends with an error, nothing
+closes the relay any more, not even the button, and the plug first waits until
+the permit is withdrawn. So a power cut during these 4 s does not close the relay
+either, whatever the setting. That includes a record that was written but could not be
 verified. A panic cannot wait; there the last verified record stays until the
 restart. The third restart without an hour of healthy
 running latches a fault. Nothing is written in the error handler itself.
