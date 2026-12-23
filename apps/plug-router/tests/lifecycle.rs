@@ -142,7 +142,8 @@ struct LocalState {
     clear_trip: bool,
     factory_reset: bool,
     commissioning_request: bool,
-    joined: Option<bool>,
+    commissioned: Option<bool>,
+    safety_passes: u32,
     diagnostics: Vec<DiagnosticEvent>,
     meter_timeout: Option<MeterFault>,
     armed_meter_timeout: Option<(u32, MeterFault)>,
@@ -192,8 +193,14 @@ impl LocalControl for TestLocal {
         core::mem::take(&mut state.factory_reset)
     }
 
-    fn set_network_joined(&mut self, joined: bool) {
-        self.0.borrow_mut().joined = Some(joined);
+    fn set_commissioned(&mut self, commissioned: bool) {
+        self.0.borrow_mut().commissioned = Some(commissioned);
+    }
+
+    fn note_safety_pass(&mut self) {
+        let mut state = self.0.borrow_mut();
+        state.safety_passes += 1;
+        state.order.push("safety-pass");
     }
 
     fn take_commissioning_requested(&mut self) -> bool {
@@ -1795,7 +1802,7 @@ fn remote_leave_stays_dark_until_a_short_press_requests_steering() {
     block_on(app.initialize()).unwrap();
     block_on(app.step()).unwrap();
     assert!(app.router().node().device().is_joined());
-    assert_eq!(local.borrow().joined, Some(true));
+    assert_eq!(local.borrow().commissioned, Some(true));
 
     let mac = app.router_mut().node_mut().device_mut().mac_mut();
     mac.set_rx_delay_us(0);
@@ -1809,7 +1816,7 @@ fn remote_leave_stays_dark_until_a_short_press_requests_steering() {
     block_on(app.step()).unwrap();
     assert!(!app.router().node().device().is_joined());
     assert!(app.router().awaiting_commissioning_request());
-    assert_eq!(local.borrow().joined, Some(false));
+    assert_eq!(local.borrow().commissioned, Some(false));
     assert_eq!(
         local.borrow().statuses.last(),
         Some(&NetworkStatus::Offline)
@@ -1942,6 +1949,88 @@ fn commissioning_request_reaching_a_joined_plug_toggles_the_relay() {
 }
 
 #[test]
+fn a_commissioned_plug_that_lost_its_network_still_switches_locally() {
+    let local = Rc::new(RefCell::new(LocalState::default()));
+    let clock = Rc::new(Cell::new(1_000));
+    let mut profile = profile();
+    let mut device = device(&mut profile);
+    let mut security = OrderedPlugSecurityStore::commissioned(local.clone());
+    let mut app = app(
+        &mut device,
+        &mut security,
+        &mut profile,
+        local.clone(),
+        clock,
+        TestMeter::new([MeterServiceOutcome::Sample(nominal_sample())]),
+        ProtectionConfig::default(),
+    );
+    block_on(app.initialize()).unwrap();
+    block_on(app.step()).unwrap();
+
+    // Leave with rejoin, and nobody answers the rejoin.
+    let mac = app.router_mut().node_mut().device_mut().mac_mut();
+    mac.set_rx_delay_us(0);
+    mac.enqueue_rx(McpsDataIndication {
+        src_address: MacAddress::Short(PanId(PAN_ID), ShortAddress::COORDINATOR),
+        dst_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(SHORT_ADDRESS)),
+        lqi: 220,
+        payload: mgmt_leave_frame(false, true),
+        security_use: false,
+    });
+    for _ in 0..3 {
+        block_on(app.step()).unwrap();
+    }
+    assert!(!app.router().node().device().is_joined());
+    assert!(app.router().node().device().secure_rejoin_pending());
+    // The button service therefore classifies a press as a toggle ...
+    assert_eq!(local.borrow().commissioned, Some(true));
+
+    // ... and a press it classified just before is a toggle here as well.
+    local.borrow_mut().commissioning_request = true;
+    let outcome = block_on(app.step()).unwrap();
+    assert_eq!(
+        outcome.commissioning_request,
+        Some(CommissioningRequestOutcome::ToggledRelay)
+    );
+    assert!(app.router().node().profile().component().is_on());
+    assert!(app.router().node().device().secure_rejoin_pending());
+}
+
+#[test]
+fn a_safety_pass_is_reported_only_after_metering_and_protection_ran() {
+    let local = Rc::new(RefCell::new(LocalState::default()));
+    let clock = Rc::new(Cell::new(1_000));
+    let mut profile = profile();
+    let mut device = device(&mut profile);
+    let mut security = security_store();
+    let mut app = app(
+        &mut device,
+        &mut security,
+        &mut profile,
+        local.clone(),
+        clock,
+        TestMeter::new([MeterServiceOutcome::InterfaceReset]),
+        ProtectionConfig::default(),
+    );
+    block_on(app.initialize()).unwrap();
+    assert_eq!(local.borrow().safety_passes, 0);
+
+    // The pass of a failed meter comes after the relay was opened for it.
+    local.borrow_mut().order.clear();
+    block_on(app.step()).unwrap();
+    let order = local.borrow().order.clone();
+    let opened = order.iter().position(|event| *event == "relay-off-sync");
+    let passed = order.iter().position(|event| *event == "safety-pass");
+    assert!(opened.unwrap() < passed.unwrap());
+    assert_eq!(local.borrow().safety_passes, 1);
+
+    // A factory reset returns before metering, so it is no safety pass.
+    local.borrow_mut().factory_reset = true;
+    block_on(app.step()).unwrap();
+    assert_eq!(local.borrow().safety_passes, 1);
+}
+
+#[test]
 fn factory_new_power_on_steers_without_a_button_press() {
     let local = Rc::new(RefCell::new(LocalState::default()));
     let clock = Rc::new(Cell::new(0));
@@ -1963,7 +2052,7 @@ fn factory_new_power_on_steers_without_a_button_press() {
     assert!(!app.router().awaiting_commissioning_request());
     assert!(!awaiting_request_recorded(&local));
     assert_eq!(steering_attempts(&local), 1);
-    assert_eq!(local.borrow().joined, Some(false));
+    assert_eq!(local.borrow().commissioned, Some(false));
     assert_ne!(
         local.borrow().statuses.last(),
         Some(&NetworkStatus::Offline)

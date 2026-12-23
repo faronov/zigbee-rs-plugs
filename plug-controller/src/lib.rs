@@ -30,11 +30,13 @@
 
 pub mod button;
 pub mod indicator;
+pub mod liveness;
 
 pub use button::{
     ButtonAction, ButtonDebouncer, ButtonEdge, ButtonGesture, ButtonGestureEvent, button_action,
 };
 pub use indicator::{NetworkStatus, status_led_on};
+pub use liveness::{MAX_SAFETY_PASS_GAP_MS, SafetyHeartbeat};
 use zigbee_plug_core::{
     ElectricalSample, PlugSettings, ProtectionAction, ProtectionConfig, ProtectionEngine,
     TripReason,

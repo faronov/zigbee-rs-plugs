@@ -6,7 +6,7 @@
 use core::{cell::RefCell, marker::PhantomData};
 
 use efr32mg21_brd4181a_plug::storage::StorageToken;
-use efr32mg21_hal::flash::{Efr32mg21Flash, FLASH_CAPACITY, FLASH_PAGE_SIZE, FlashError};
+use efr32s2_hal::flash::{Efr32s2Flash, FLASH_CAPACITY, FLASH_PAGE_SIZE, FlashError};
 use embedded_storage::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
 use static_cell::StaticCell;
 use zigbee_runtime::{
@@ -36,7 +36,7 @@ const _: () = assert!(SECURITY_FLASH_END as usize == FLASH_CAPACITY);
 
 /// Caller-owned one-time slot for the physical flash-controller token.
 pub struct FlashStorageCell {
-    inner: StaticCell<RefCell<Efr32mg21Flash>>,
+    inner: StaticCell<RefCell<Efr32s2Flash>>,
 }
 
 impl FlashStorageCell {
@@ -61,14 +61,14 @@ pub type SecurityFlash = PartitionFlash<SecurityRegion>;
 
 /// Product-owned, type-distinguished bounds-checked view of internal flash.
 pub struct PartitionFlash<Region> {
-    flash: &'static RefCell<Efr32mg21Flash>,
+    flash: &'static RefCell<Efr32s2Flash>,
     start: u32,
     size: usize,
     _region: PhantomData<Region>,
 }
 
 impl<Region> PartitionFlash<Region> {
-    const fn new(flash: &'static RefCell<Efr32mg21Flash>, start: u32, size: usize) -> Self {
+    const fn new(flash: &'static RefCell<Efr32s2Flash>, start: u32, size: usize) -> Self {
         Self {
             flash,
             start,
@@ -93,7 +93,7 @@ impl<Region> ErrorType for PartitionFlash<Region> {
 }
 
 impl<Region> ReadNorFlash for PartitionFlash<Region> {
-    const READ_SIZE: usize = Efr32mg21Flash::READ_SIZE;
+    const READ_SIZE: usize = Efr32s2Flash::READ_SIZE;
 
     fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
         let physical = self.physical_offset(offset, bytes.len())?;
@@ -109,8 +109,8 @@ impl<Region> ReadNorFlash for PartitionFlash<Region> {
 }
 
 impl<Region> NorFlash for PartitionFlash<Region> {
-    const WRITE_SIZE: usize = Efr32mg21Flash::WRITE_SIZE;
-    const ERASE_SIZE: usize = Efr32mg21Flash::ERASE_SIZE;
+    const WRITE_SIZE: usize = Efr32s2Flash::WRITE_SIZE;
+    const ERASE_SIZE: usize = Efr32s2Flash::ERASE_SIZE;
 
     fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
         if from >= to {

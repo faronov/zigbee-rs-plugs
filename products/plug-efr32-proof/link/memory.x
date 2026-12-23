@@ -1,4 +1,4 @@
-/* BRD4181A / EFR32MG21A020F512IM32 smart-plug proof.
+/* BRD4181A / EFR32MG21A010F1024IM32 smart-plug proof.
  *
  * 0x00000000..0x00003FFF  reserved bootloader
  * 0x00004000..0x00077FFF  application (464 KiB)

@@ -47,7 +47,7 @@ static LOCAL_RELAY_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static ACKED_LOCAL_RELAY_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static FACTORY_RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CLEAR_TRIP_REQUESTED: AtomicBool = AtomicBool::new(false);
-static NETWORK_JOINED: AtomicBool = AtomicBool::new(false);
+static COMMISSIONED: AtomicBool = AtomicBool::new(false);
 static COMMISSIONING_REQUESTED: AtomicBool = AtomicBool::new(false);
 static METER_TIMEOUT_ARMED: AtomicBool = AtomicBool::new(false);
 static METER_TIMEOUT_DEADLINE_MS: AtomicU32 = AtomicU32::new(0);
@@ -149,11 +149,11 @@ pub fn systick_1ms(now_ms: u32) {
         state.desired_relay_on = false;
     }
 
-    let joined = NETWORK_JOINED.load(Ordering::Acquire);
+    let commissioned = COMMISSIONED.load(Ordering::Acquire);
     let action = state
         .gesture
         .sample(now_ms, state.button.is_pressed())
-        .map(|gesture| button_action(gesture, safety_tripped, joined));
+        .map(|gesture| button_action(gesture, safety_tripped, commissioned));
     match action {
         Some(ButtonAction::ClearTrip) => {
             CLEAR_TRIP_REQUESTED.store(true, Ordering::Release);
@@ -278,9 +278,12 @@ impl LocalControl for EfrLocalControl {
         take_flag(&FACTORY_RESET_REQUESTED)
     }
 
-    fn set_network_joined(&mut self, joined: bool) {
-        NETWORK_JOINED.store(joined, Ordering::Release);
+    fn set_commissioned(&mut self, commissioned: bool) {
+        COMMISSIONED.store(commissioned, Ordering::Release);
     }
+
+    /// The proof image runs no watchdog.
+    fn note_safety_pass(&mut self) {}
 
     fn take_commissioning_requested(&mut self) -> bool {
         take_flag(&COMMISSIONING_REQUESTED)

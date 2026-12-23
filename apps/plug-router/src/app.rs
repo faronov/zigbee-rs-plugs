@@ -2,9 +2,9 @@
 
 use core::future::Future;
 
-#[cfg(feature = "router")]
-use router_app::ParentRouterApp;
 use router_app::{AlwaysOnEndDeviceApp, Diagnostics, RouterAppError, StepEvents, Supervisor};
+#[cfg(feature = "router")]
+use router_app::{ApsTableLifecycle, NoApsTables, NoObserver, ParentRouterApp};
 use zigbee_mac::MacDriver;
 #[cfg(feature = "router")]
 use zigbee_mac::ParentMacDriver;
@@ -14,6 +14,8 @@ use zigbee_plug_profile::ZigbeePlug;
 use zigbee_runtime::child_store::ChildTableStore;
 use zigbee_runtime::nv_storage::{NvError, NvStorage};
 use zigbee_runtime::profile::DeviceProfile;
+#[cfg(feature = "router")]
+use zigbee_runtime::role::Router;
 use zigbee_runtime::security_store::SecurityStateStore;
 
 use crate::capabilities::{LocalControl, LocalRelaySelection, PlugClock, RelayCommand};
@@ -27,13 +29,13 @@ const ON_OFF_TICK_MS: u32 = 100;
 
 type PlugProfile = DeviceProfile<ZigbeePlug>;
 #[cfg(feature = "router")]
-type PlugParent<'a, M, S, C, L, Sv, D> =
-    ParentRouterApp<'a, M, S, PlugProfile, C, PlugStatus<L>, Sv, D>;
+type PlugParent<'a, M, S, C, L, Sv, D, A> =
+    ParentRouterApp<'a, M, S, PlugProfile, C, PlugStatus<L>, Sv, D, NoObserver, A>;
 type PlugEndDevice<'a, M, S, L, Sv, D> =
     AlwaysOnEndDeviceApp<'a, M, S, PlugProfile, PlugStatus<L>, Sv, D>;
 #[cfg(feature = "router")]
-type ParentPlugCore<'a, M, S, C, L, Sv, D, Me, N, Cl> =
-    PlugCore<PlugParent<'a, M, S, C, L, Sv, D>, Me, N, Cl>;
+type ParentPlugCore<'a, M, S, C, L, Sv, D, Me, N, Cl, A> =
+    PlugCore<PlugParent<'a, M, S, C, L, Sv, D, A>, Me, N, Cl>;
 type EndDevicePlugCore<'a, M, S, L, Sv, D, Me, N, Cl> =
     PlugCore<PlugEndDevice<'a, M, S, L, Sv, D>, Me, N, Cl>;
 
@@ -65,7 +67,7 @@ pub enum CommissioningRequestOutcome {
     /// Steering runs on the next step.
     Started,
     /// The node joined after the button service last observed the network
-    /// state, so the press toggled the relay as a joined press does.
+    /// state, so the press toggled the relay as on any commissioned plug.
     ToggledRelay,
     /// The frontend refused the request without being joined (a factory
     /// reset was still pending).
@@ -175,6 +177,8 @@ trait PlugNetworkFrontend {
     fn local_mut(&mut self) -> &mut Self::Local;
     fn factory_reset_pending(&self) -> bool;
     fn is_joined(&self) -> bool;
+    /// Belongs to a network, even while a secured rejoin is still pending.
+    fn is_commissioned(&self) -> bool;
     fn request_commissioning(&mut self) -> bool;
     fn awaiting_commissioning_request(&self) -> bool;
     fn initialize_frontend(&mut self) -> impl Future<Output = Result<(), RouterAppError>> + '_;
@@ -183,7 +187,7 @@ trait PlugNetworkFrontend {
 }
 
 #[cfg(feature = "router")]
-impl<'a, M, S, C, L, Sv, D> PlugNetworkFrontend for PlugParent<'a, M, S, C, L, Sv, D>
+impl<'a, M, S, C, L, Sv, D, A> PlugNetworkFrontend for PlugParent<'a, M, S, C, L, Sv, D, A>
 where
     M: ParentMacDriver,
     S: SecurityStateStore,
@@ -191,6 +195,7 @@ where
     L: LocalControl,
     Sv: Supervisor,
     D: Diagnostics,
+    A: ApsTableLifecycle<M, S, PlugProfile, Router>,
 {
     type Local = L;
 
@@ -208,6 +213,11 @@ where
 
     fn is_joined(&self) -> bool {
         self.node().device().is_joined()
+    }
+
+    fn is_commissioned(&self) -> bool {
+        let device = self.node().device();
+        device.is_joined() || device.secure_rejoin_pending()
     }
 
     fn request_commissioning(&mut self) -> bool {
@@ -259,6 +269,11 @@ where
 
     fn is_joined(&self) -> bool {
         self.node().device().is_joined()
+    }
+
+    fn is_commissioned(&self) -> bool {
+        let device = self.node().device();
+        device.is_joined() || device.secure_rejoin_pending()
     }
 
     fn request_commissioning(&mut self) -> bool {
@@ -458,15 +473,15 @@ where
         }
     }
 
-    /// Publish the joined state used by the button service and keep a
+    /// Publish the network membership used by the button service and keep a
     /// factory-new node that waits for a commissioning request dark instead
     /// of showing the generic "starting" blink.
     fn publish_network_state(&mut self) {
-        let joined = self.router.is_joined();
+        let commissioned = self.router.is_commissioned();
         let awaiting = self.router.awaiting_commissioning_request();
         let tripped = self.safety_tripped();
         let local = self.router.local_mut();
-        local.set_network_joined(joined);
+        local.set_commissioned(commissioned);
         if awaiting && !tripped {
             local.set_network_status(NetworkStatus::Offline);
         }
@@ -478,13 +493,13 @@ where
         if !self.router.local_mut().take_commissioning_requested() {
             return None;
         }
-        let outcome = if self.router.request_commissioning() {
-            CommissioningRequestOutcome::Started
-        } else if self.router.is_joined() {
+        let outcome = if self.router.is_commissioned() {
             let relay_on = self.router.plug_mut().is_on();
             self.router.plug_mut().local_set_on(!relay_on);
             self.reconcile();
             CommissioningRequestOutcome::ToggledRelay
+        } else if self.router.request_commissioning() {
+            CommissioningRequestOutcome::Started
         } else {
             CommissioningRequestOutcome::Ignored
         };
@@ -615,6 +630,7 @@ where
         let meter_now_ms = self.clock.now_ms();
         let meter = self.meter.service(meter_now_ms);
         self.process_meter(meter_now_ms, meter);
+        self.router.local_mut().note_safety_pass();
 
         let network = self.router.step_frontend().await?;
         self.publish_network_state();
@@ -699,9 +715,10 @@ where
 
 /// Child-capable smart-plug frontend for MACs with audited parent support.
 ///
-/// This retains the original public API used by all six TLSR8258 products.
+/// All six TLSR8258 products use it. `A` selects durable APS tables
+/// (`router_app::PersistentApsTables`).
 #[cfg(feature = "router")]
-pub struct PlugRouterApp<'a, M, S, C, L, Sv, D, Me, N, Cl>
+pub struct PlugRouterApp<'a, M, S, C, L, Sv, D, Me, N, Cl, A = NoApsTables>
 where
     M: ParentMacDriver,
     S: SecurityStateStore,
@@ -712,12 +729,13 @@ where
     Me: MeterService,
     N: NvStorage,
     Cl: PlugClock,
+    A: ApsTableLifecycle<M, S, PlugProfile, Router>,
 {
-    core: ParentPlugCore<'a, M, S, C, L, Sv, D, Me, N, Cl>,
+    core: ParentPlugCore<'a, M, S, C, L, Sv, D, Me, N, Cl, A>,
 }
 
 #[cfg(feature = "router")]
-impl<'a, M, S, C, L, Sv, D, Me, N, Cl> PlugRouterApp<'a, M, S, C, L, Sv, D, Me, N, Cl>
+impl<'a, M, S, C, L, Sv, D, Me, N, Cl, A> PlugRouterApp<'a, M, S, C, L, Sv, D, Me, N, Cl, A>
 where
     M: ParentMacDriver,
     S: SecurityStateStore,
@@ -728,9 +746,10 @@ where
     Me: MeterService,
     N: NvStorage,
     Cl: PlugClock,
+    A: ApsTableLifecycle<M, S, PlugProfile, Router>,
 {
     pub fn new(
-        router: PlugParent<'a, M, S, C, L, Sv, D>,
+        router: PlugParent<'a, M, S, C, L, Sv, D, A>,
         controller: PlugController,
         meter: Me,
         app_state: N,
@@ -747,7 +766,7 @@ where
     }
 
     pub fn new_with_meter_health(
-        router: PlugParent<'a, M, S, C, L, Sv, D>,
+        router: PlugParent<'a, M, S, C, L, Sv, D, A>,
         controller: PlugController,
         meter: Me,
         app_state: N,
@@ -763,11 +782,11 @@ where
         self.core.startup_outputs()
     }
 
-    pub const fn router(&self) -> &PlugParent<'a, M, S, C, L, Sv, D> {
+    pub const fn router(&self) -> &PlugParent<'a, M, S, C, L, Sv, D, A> {
         &self.core.router
     }
 
-    pub fn router_mut(&mut self) -> &mut PlugParent<'a, M, S, C, L, Sv, D> {
+    pub fn router_mut(&mut self) -> &mut PlugParent<'a, M, S, C, L, Sv, D, A> {
         &mut self.core.router
     }
 

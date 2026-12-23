@@ -8,7 +8,7 @@ description = "BRD4181A smart-plug proof board resources"
 publish = false
 
 [dependencies]
-efr32mg21-hal.workspace = true
+efr32s2-hal = { workspace = true, features = ["efr32mg21"] }
 
 [lints.rust]
 # Claiming typed HAL pins is the one audited unsafe boundary in this BSP.

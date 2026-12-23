@@ -10,7 +10,6 @@ bl0937.workspace = true
 tlsr8258-zbeacon-ts011f-bl0937.workspace = true
 zigbee-plug-core.workspace = true
 zigbee-plug-hardware.workspace = true
-zigbee-plug-storage.workspace = true
 
 [lints]
 workspace = true

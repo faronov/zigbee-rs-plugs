@@ -1,12 +1,10 @@
 //! TLSR8258 smart-plug firmware entry point.
 //!
 //! Exactly one product feature selects the firmware image built here (see
-//! the `compile_error!` guards below): four BL0942 products share
-//! [`bl0942_app`]'s router loop and board; two incompatible BL0937 products
-//! share [`bl0937_app`]'s capture-based router loop through compile-time
-//! board/product selection. Neither module is compiled unless its feature
-//! is selected, so a given firmware image only ever links one metering
-//! driver, one board crate, and one product crate.
+//! the `compile_error!` guards below). It selects one product crate, which
+//! names its board, and one meter module, so an image only ever links one
+//! metering driver, one board crate, and one product crate. [`app`] is the
+//! composition shared by all of them.
 //!
 //! EXPERIMENTAL: no image built from this crate has been run on TLSR8258
 //! hardware. See `README.md` in this directory and the workspace's
@@ -68,30 +66,33 @@ reject_pair!("tz3000-zloso4jk", "legacy-bl0937-pd6");
 reject_pair!("tz3000-zloso4jk", "zbeacon-ts011f-512k");
 reject_pair!("legacy-bl0937-pd6", "zbeacon-ts011f-512k");
 
-#[cfg(any(feature = "legacy-bl0937-pd6", feature = "zbeacon-ts011f-512k",))]
-mod bl0937_app;
-#[cfg(any(feature = "legacy-bl0937-pd6", feature = "zbeacon-ts011f-512k",))]
-mod bl0937_task;
-#[cfg(any(
-    feature = "tz3000-gjnozsaz-1m",
-    feature = "tz3000-gjnozsaz-512k",
-    feature = "tz3000-w0qqde0g",
-    feature = "tz3000-zloso4jk",
-))]
-mod bl0942_app;
-#[cfg(any(
-    feature = "tz3000-gjnozsaz-1m",
-    feature = "tz3000-gjnozsaz-512k",
-    feature = "tz3000-w0qqde0g",
-    feature = "tz3000-zloso4jk",
-))]
-mod bl0942_task;
+mod app;
 mod local_control;
+#[cfg(feature = "meter-bl0937")]
+#[path = "bl0937_task.rs"]
+mod meter_task;
+#[cfg(feature = "meter-bl0942")]
+#[path = "bl0942_task.rs"]
+mod meter_task;
 mod plug_platform;
 mod router_support;
 
+#[cfg(feature = "legacy-bl0937-pd6")]
+use legacy_bl0937_pd6 as product;
+#[cfg(feature = "tz3000-gjnozsaz-1m")]
+use tz3000_gjnozsaz_1m as product;
+#[cfg(feature = "tz3000-gjnozsaz-512k")]
+use tz3000_gjnozsaz_512k as product;
+#[cfg(feature = "tz3000-w0qqde0g")]
+use tz3000_w0qqde0g as product;
+#[cfg(feature = "tz3000-zloso4jk")]
+use tz3000_zloso4jk as product;
+#[cfg(feature = "zbeacon-ts011f-512k")]
+use zbeacon_ts011f_512k as product;
+
 use tlsr8258_rt as _;
 
+/// Relay off, fault LED on, no further progress.
 #[panic_handler]
 fn panic_handler(_info: &core::panic::PanicInfo) -> ! {
     local_control::enter_fault()
@@ -104,35 +105,12 @@ fn panic_handler(_info: &core::panic::PanicInfo) -> ! {
 #[unsafe(link_section = ".ram_code")]
 pub extern "C" fn irq_handler() {
     tlsr8258_hal::radio::handle_irq();
-    #[cfg(any(feature = "legacy-bl0937-pd6", feature = "zbeacon-ts011f-512k",))]
-    tlsr8258_hal::capture::handle_irq();
+    #[cfg(feature = "meter-bl0937")]
+    meter_task::handle_capture_irq();
     local_control::handle_timer_irq();
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _rust_entry() -> ! {
-    if tlsr8258_hal::clocks::init().is_err() {
-        // Fail closed: no board resources (relay/LED/etc.) exist yet at
-        // this point in boot, so there is nothing for a board-level
-        // `fail()` helper to safely drive to a defined state. Halt via
-        // the panic handler above rather than proceeding with
-        // unconfigured/uncalibrated clocks, which would silently mistime
-        // every later UART/radio/RTCC/relay operation.
-        panic!("tlsr8258_hal::clocks::init failed");
-    }
-    // Timer0 backs every bounded HAL wait and the ADC-based Zbit flash
-    // voltage guard. It must be running before either product app
-    // constructs its MAC, ADC, or persistence stack.
-    tlsr8258_hal::timer::init();
-
-    #[cfg(any(
-        feature = "tz3000-gjnozsaz-1m",
-        feature = "tz3000-gjnozsaz-512k",
-        feature = "tz3000-w0qqde0g",
-        feature = "tz3000-zloso4jk",
-    ))]
-    bl0942_app::run();
-
-    #[cfg(any(feature = "legacy-bl0937-pd6", feature = "zbeacon-ts011f-512k",))]
-    bl0937_app::run();
+    app::run()
 }

@@ -1,6 +1,6 @@
 //! BRD4181A/BRD4001A resources for the EFR32 smart-plug proof.
 //!
-//! This crate supports exactly `EFR32MG21A020F512IM32`:
+//! This crate supports exactly `EFR32MG21A010F1024IM32` (Silicon Labs UG386):
 //!
 //! - built-in BTN0: PD2, active low, externally biased by BRD4001A;
 //! - built-in LED0: PB0, active high;
@@ -18,17 +18,18 @@ pub mod storage;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use efr32mg21_hal::{
+use efr32s2_hal::{
     clock::{ClockControl, ClockError, HfxoConfig, SystemClocks},
     gpio::{Disabled, Input, Level, Pin, Port, Pull, PushPull},
     peripherals::Peripherals,
+    radio::RadioToken,
 };
 
 use storage::StorageToken;
 
 pub const BOARD_RADIO: &str = "BRD4181A";
 pub const BOARD_MAIN: &str = "BRD4001A";
-pub const MCU_PART: &str = "EFR32MG21A020F512IM32";
+pub const MCU_PART: &str = "EFR32MG21A010F1024IM32";
 pub const HCLK_HZ: u32 = 38_400_000;
 pub const HFXO_CTUNE: u16 = 133;
 
@@ -58,6 +59,7 @@ pub struct BoardResources {
     /// PC3 is already configured push-pull and inactive when returned.
     pub relay: RelayOutput,
     pub storage: StorageToken,
+    pub radio: RadioToken,
 }
 
 impl BoardResources {
@@ -97,6 +99,7 @@ impl BoardResources {
             button: ButtonToken(button),
             relay,
             storage: StorageToken::new(peripherals.flash),
+            radio: peripherals.radio,
         })
     }
 }

@@ -97,17 +97,30 @@ pub struct ProtectionConfig {
     pub restart_delay_ms: u32,
 }
 
+/// Rated current of a CEE 7 plug and socket. No product may trip later.
+pub const RATED_CURRENT_MA: u32 = 16_000;
+
+impl ProtectionConfig {
+    pub const DEFAULT: Self = Self {
+        min_voltage_mv: 180_000,
+        max_voltage_mv: 250_000,
+        max_current_ma: RATED_CURRENT_MA,
+        max_power_mw: 3_680_000,
+        trip_delay_ms: 5_000,
+        auto_restart_voltage: false,
+        restart_delay_ms: 30_000,
+    };
+
+    /// Whether over-current protection is enabled at or below the plug's
+    /// rating. Every product asserts this at compile time.
+    pub const fn is_within_rating(&self) -> bool {
+        self.max_current_ma != 0 && self.max_current_ma <= RATED_CURRENT_MA
+    }
+}
+
 impl Default for ProtectionConfig {
     fn default() -> Self {
-        Self {
-            min_voltage_mv: 180_000,
-            max_voltage_mv: 250_000,
-            max_current_ma: 16_000,
-            max_power_mw: 3_680_000,
-            trip_delay_ms: 5_000,
-            auto_restart_voltage: false,
-            restart_delay_ms: 30_000,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -185,8 +198,10 @@ impl ProtectionEngine {
             return ProtectionAction::None;
         };
 
-        if self.pending != Some(reason) {
-            self.pending = Some(reason);
+        // The delay runs over the whole time outside the limits. A load near
+        // the rating alternates between over-current and over-power samples,
+        // which must not restart it.
+        if self.pending.replace(reason).is_none() {
             self.pending_since_ms = now_ms;
             return ProtectionAction::None;
         }
@@ -431,6 +446,58 @@ mod tests {
             engine.update(100_000, nominal(), false),
             ProtectionAction::None
         );
+    }
+
+    #[test]
+    fn alternating_violations_do_not_restart_the_trip_delay() {
+        let mut engine = ProtectionEngine::new(ProtectionConfig::DEFAULT);
+        let mut current = nominal();
+        current.current_ma = 16_050;
+        let mut power = nominal();
+        power.active_power_mw = 3_700_000;
+        for second in 0..5 {
+            let sample = if second % 2 == 0 { current } else { power };
+            assert_eq!(
+                engine.update(second * 1_000, sample, true),
+                ProtectionAction::None
+            );
+        }
+        assert_eq!(
+            engine.update(5_000, power, true),
+            ProtectionAction::Trip(TripReason::OverPower)
+        );
+    }
+
+    #[test]
+    fn a_safe_sample_restarts_the_trip_delay() {
+        let mut engine = ProtectionEngine::new(ProtectionConfig::DEFAULT);
+        let mut overload = nominal();
+        overload.current_ma = 17_000;
+        assert_eq!(engine.update(0, overload, true), ProtectionAction::None);
+        assert_eq!(
+            engine.update(4_000, nominal(), true),
+            ProtectionAction::None
+        );
+        assert_eq!(engine.update(5_000, overload, true), ProtectionAction::None);
+        assert_eq!(engine.update(9_999, overload, true), ProtectionAction::None);
+        assert_eq!(
+            engine.update(10_000, overload, true),
+            ProtectionAction::Trip(TripReason::OverCurrent)
+        );
+    }
+
+    #[test]
+    fn over_current_protection_must_stay_within_the_rating() {
+        assert!(ProtectionConfig::DEFAULT.is_within_rating());
+        for max_current_ma in [0, RATED_CURRENT_MA + 1] {
+            assert!(
+                !ProtectionConfig {
+                    max_current_ma,
+                    ..ProtectionConfig::DEFAULT
+                }
+                .is_within_rating()
+            );
+        }
     }
 
     #[test]

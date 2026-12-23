@@ -32,6 +32,29 @@ use zigbee_plug_core::ElectricalSample;
 
 use bl0937::{Bl0937, Calibration, MeasurementMode, PulseWindow, SelPolarity};
 
+use crate::product::{self, board::Bl0937Pins};
+
+pub type FittedMeter = Bl0937Task;
+
+/// Build the BL0937 task with the product's calibration.
+pub fn fitted_meter(pins: Bl0937Pins) -> Option<FittedMeter> {
+    Bl0937Task::new(
+        pins.cf,
+        pins.cf1,
+        pins.sel,
+        product::bl0937_calibration(),
+        product::BL0937_SEL_POLARITY,
+    )
+    .ok()
+}
+
+/// Service the CF/CF1 pulse capture. Out of line so it stays in flash instead
+/// of RAM code; pulses are at most a few hundred Hz.
+#[inline(never)]
+pub fn handle_capture_irq() {
+    capture::handle_irq();
+}
+
 /// Capture channel indices, matching this task's [`capture::configure_channel`]
 /// calls in [`Bl0937Task::new`]. Not `bl0937`/`tlsr8258_hal` constants —
 /// this module's own bookkeeping.

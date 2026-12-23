@@ -12,7 +12,6 @@
 
 mod platform;
 mod time_driver;
-mod vectors;
 
 use efr32mg21_brd4181a_plug::{BoardResources, storage::StorageToken};
 use embassy_executor::Spawner;
@@ -24,11 +23,7 @@ use plug_efr32_proof::{
 use plug_router_app::{AlwaysOnEndDevicePlugApp, PlugStatus};
 use router_app::{AlwaysOnEndDeviceApp, NoDiagnostics, RouterParts};
 use static_cell::StaticCell;
-use zigbee_mac::{
-    MacDriver,
-    efr32s2::Efr32s2Mac,
-    pib::{PibAttribute, PibValue},
-};
+use zigbee_mac::efr32s2::{Efr32s2RadioPhy, Efr32s2SoftMac};
 use zigbee_nwk::DeviceType;
 use zigbee_plug_controller::PlugController;
 use zigbee_plug_core::{PlugSettings, ProtectionConfig};
@@ -39,12 +34,12 @@ use zigbee_types::ChannelMask;
 use zigbee_zcl::clusters::basic::PowerSource;
 
 #[allow(unused_imports)]
-use vectors::__INTERRUPTS;
+use efr32s2_hal::vectors::__INTERRUPTS;
 
-type ProofDevice = ZigbeeDevice<Efr32s2Mac, EndDevice>;
+type ProofDevice = ZigbeeDevice<Efr32s2SoftMac, EndDevice>;
 type ProofEndDevice = AlwaysOnEndDeviceApp<
     'static,
-    Efr32s2Mac,
+    Efr32s2SoftMac,
     SecurityStore,
     PlugProfile,
     PlugStatus<platform::EfrLocalControl>,
@@ -53,7 +48,7 @@ type ProofEndDevice = AlwaysOnEndDeviceApp<
 >;
 type SharedPlugApp = AlwaysOnEndDevicePlugApp<
     'static,
-    Efr32s2Mac,
+    Efr32s2SoftMac,
     SecurityStore,
     platform::EfrLocalControl,
     platform::EfrSupervisor,
@@ -105,6 +100,7 @@ async fn main(_spawner: Spawner) {
         button,
         relay,
         storage,
+        radio,
     } = BoardResources::take().unwrap_or_else(|| platform::reset());
 
     efr32mg21_brd4181a_plug::init_clocks(clocks).unwrap_or_else(|_| platform::reset());
@@ -123,7 +119,10 @@ async fn main(_spawner: Spawner) {
 
     let (application_store, security_store) = open_storage(storage);
 
-    let mut mac = Efr32s2Mac::new();
+    let Ok(phy) = Efr32s2RadioPhy::new(radio) else {
+        platform::reset()
+    };
+    let mut mac: Efr32s2SoftMac = phy.into_soft_mac().unwrap_or_else(|_| platform::reset());
     if !plug_efr32_proof::crypto::aes_startup_known_answer_test(&mut mac) {
         platform::reset();
     }
@@ -132,16 +131,10 @@ async fn main(_spawner: Spawner) {
         plug_efr32_proof::crypto::AES_IMPLEMENTATION
     );
 
-    cortex_m::peripheral::NVIC::unpend(vectors::Interrupt::FrcPri);
-    // SAFETY: Efr32s2Mac is the sole owner of FRC_PRI in this composition.
-    unsafe { cortex_m::peripheral::NVIC::unmask(vectors::Interrupt::FrcPri) };
-
-    let ieee_address = match mac.mlme_get(PibAttribute::MacExtendedAddress).await {
-        Ok(PibValue::ExtendedAddress(address)) if address != [0; 8] && address != [0xFF; 8] => {
-            address
-        }
-        _ => platform::reset(),
-    };
+    let ieee_address = mac.pib().extended_address();
+    if ieee_address == [0; 8] || ieee_address == [0xFF; 8] {
+        platform::reset();
+    }
 
     let profile = PROFILE.init(plug_efr32_proof::profile::plug_profile());
     let device: &'static mut ProofDevice = ZigbeeDevice::builder(mac)

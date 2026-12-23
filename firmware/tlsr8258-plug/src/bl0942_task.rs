@@ -17,8 +17,31 @@
 
 use bl0942::{Calibration, EnergyTracker, FeedResult, RawFrame, StreamParser};
 use plug_router_app::{MeterService, MeterServiceOutcome};
-use tlsr8258_hal::uart::Uart;
+use tlsr8258_hal::timer;
+use tlsr8258_hal::uart::{Config, Parity, StopBits, Uart};
 use zigbee_plug_core::ElectricalSample;
+
+use crate::product::board::Bl0942Pins;
+
+pub type FittedMeter = Bl0942Task;
+
+/// Build the BL0942 task on the board's metering UART (4800 8N1).
+pub fn fitted_meter(
+    pins: Bl0942Pins,
+    uart: tlsr8258_hal::peripherals::Uart,
+) -> Option<FittedMeter> {
+    let config = Config {
+        tx: pins.tx,
+        rx: pins.rx,
+        baud_rate: 4_800,
+        system_clock_hz: timer::TICKS_PER_MS * 1_000,
+        parity: Parity::None,
+        stop_bits: StopBits::One,
+        rts: None,
+        cts: None,
+    };
+    Some(Bl0942Task::new(Uart::new(uart, config).ok()?))
+}
 
 /// BL0942 protocol device address. This firmware only ever drives one
 /// metering IC per board, so the fixed single-device address (0) is used;
@@ -54,9 +77,8 @@ pub struct Bl0942Task {
 }
 
 impl Bl0942Task {
-    /// `now_ms` is the current bounded millisecond clock; the first request
-    /// is scheduled immediately (`next_request_at_ms = now_ms`).
-    pub fn new(uart: Uart, now_ms: u32) -> Self {
+    /// The first request is due as soon as the plug clock starts (at 0).
+    pub fn new(uart: Uart) -> Self {
         let calibration = Calibration::common_reference_board();
         Self {
             uart,
@@ -68,7 +90,7 @@ impl Bl0942Task {
             energy: EnergyTracker::new(calibration.energy_counts_per_kwh)
                 .expect("reference calibration's energy_counts_per_kwh is nonzero"),
             tx: TxState::Idle,
-            next_request_at_ms: now_ms,
+            next_request_at_ms: 0,
         }
     }
 
@@ -88,7 +110,7 @@ impl Bl0942Task {
 
     /// One bounded poll: drives the TX request state machine, then drains
     /// up to [`MAX_RX_BYTES_PER_POLL`] bytes into the stream parser. Call
-    /// at a steady cadence from the main loop (see `bl0942_app.rs`).
+    /// at a steady cadence from the main loop (see `app.rs`).
     pub fn poll(&mut self, now_ms: u32) -> MeterServiceOutcome {
         if let Some(outcome) = self.drive_tx(now_ms) {
             return outcome;

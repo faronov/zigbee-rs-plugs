@@ -153,25 +153,26 @@ pub enum ButtonAction {
 
 /// Map a completed button gesture to a plug action.
 ///
-/// - A long hold always factory-resets, even while tripped or unjoined.
+/// - A long hold always factory-resets, even while tripped or factory-new.
 /// - A short press first acknowledges a latched trip, so the same physical
 ///   control can never be used to force power back on while unsafe.
-/// - Otherwise a short press toggles the relay while joined and requests
-///   commissioning while not joined (factory-new, after a Leave, or while a
-///   join backoff is running).
+/// - Otherwise a short press toggles the relay on a commissioned plug, also
+///   while its network is unreachable or a rejoin is running, and requests
+///   commissioning on a factory-new one (never joined, or after a Leave).
 ///
-/// `joined` is the last network state published by the main loop. The main
-/// loop resolves the small race where the node joined after publication by
-/// treating a refused commissioning request on a joined node as a toggle.
+/// `commissioned` is the last network membership published by the main loop.
+/// The main loop resolves the small race where the node joined after
+/// publication by treating a commissioning request on a commissioned node as
+/// a toggle.
 pub const fn button_action(
     gesture: ButtonGestureEvent,
     safety_tripped: bool,
-    joined: bool,
+    commissioned: bool,
 ) -> ButtonAction {
     match gesture {
         ButtonGestureEvent::LongPress => ButtonAction::FactoryReset,
         ButtonGestureEvent::ShortPress if safety_tripped => ButtonAction::ClearTrip,
-        ButtonGestureEvent::ShortPress if joined => ButtonAction::ToggleRelay,
+        ButtonGestureEvent::ShortPress if commissioned => ButtonAction::ToggleRelay,
         ButtonGestureEvent::ShortPress => ButtonAction::RequestCommissioning,
     }
 }
@@ -183,9 +184,9 @@ mod tests {
     #[test]
     fn long_press_always_factory_resets() {
         for tripped in [false, true] {
-            for joined in [false, true] {
+            for commissioned in [false, true] {
                 assert_eq!(
-                    button_action(ButtonGestureEvent::LongPress, tripped, joined),
+                    button_action(ButtonGestureEvent::LongPress, tripped, commissioned),
                     ButtonAction::FactoryReset
                 );
             }
@@ -194,16 +195,16 @@ mod tests {
 
     #[test]
     fn short_press_acknowledges_a_trip_before_anything_else() {
-        for joined in [false, true] {
+        for commissioned in [false, true] {
             assert_eq!(
-                button_action(ButtonGestureEvent::ShortPress, true, joined),
+                button_action(ButtonGestureEvent::ShortPress, true, commissioned),
                 ButtonAction::ClearTrip
             );
         }
     }
 
     #[test]
-    fn short_press_toggles_only_while_joined() {
+    fn short_press_toggles_only_on_a_commissioned_plug() {
         assert_eq!(
             button_action(ButtonGestureEvent::ShortPress, false, true),
             ButtonAction::ToggleRelay

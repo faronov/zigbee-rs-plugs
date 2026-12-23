@@ -5,28 +5,34 @@
  * crate's own `build.rs`, which copies exactly one of the two canonical
  * scripts under `link/` to `OUT_DIR/memory.x` (see `link/README.md`).
  *
- * Cache/RAM/RF-DMA layout is carried over unmodified from the proven
- * zigbee-rs `products/tlsr8258-tb04/link/memory.x`:
+ * Cache/RAM/RF-DMA/stack layout follows the router image of zigbee-rs
+ * `products/tlsr8258-tb04/link/memory.x`:
  *   0x840000 + A         RAM-code backing end / I-cache tag start
  *   0x840100 + A         I-cache tag end / I-cache data start
  *   0x840900 + A         I-cache data end / .data start
+ *   >= 4096 bytes        unused gap between the last static byte and the guard
+ *   0x84ABC0             SVC stack guard (64 bytes)
+ *   0x84AC00             SVC stack bottom (20 KiB)
+ *   0x84FC00             SVC stack top / IRQ stack bottom (1 KiB)
  *   0x850000             top of SRAM
  * A is the RAM-code preload size rounded up to 256 bytes.
  *
  * Flash partitions (`zigbee_plug_hardware::TLSR8258_512K_LAYOUT`):
- *   firmware            0x000000..0x070000  (this script's FLASH region)
- *   child-table journal  0x070000..0x072000  (two-sector durable journal)
- *   application NV      0x072000..0x074000  (product-owned log NV)
- *   security journal     0x074000..0x076000  (Zigbee security counters)
- *   factory/read-only    0x076000..0x078000  (documented, not writable here)
- *   capacity              0x080000            (512 KiB)
+ *   firmware              0x000000..0x06C000  (this script's FLASH region)
+ *   APS-table journal     0x06C000..0x06E000  (bindings, groups, link keys)
+ *   GP Proxy Table        0x06E000..0x070000  (Green Power Proxy Basic)
+ *   child-table journal   0x070000..0x072000
+ *   application NV        0x072000..0x074000  (product-owned log NV)
+ *   security journal      0x074000..0x076000  (Zigbee security counters)
+ *   factory/read-only     0x076000..0x078000  (documented, not writable here)
+ *   capacity              0x080000
  *
- * The firmware image must end strictly before `_child_nv_start_`: it must never
- * overlap any durable journal.
+ * Every journal is two 4 KiB sectors. The firmware image must end strictly
+ * before `_aps_nv_start_`.
  */
 MEMORY
 {
-    FLASH : ORIGIN = 0x00000000, LENGTH = 0x70000
+    FLASH : ORIGIN = 0x00000000, LENGTH = 0x6C000
     RAM   : ORIGIN = 0x00840000, LENGTH = 0x10000
 }
 
@@ -100,9 +106,13 @@ SECTIONS
         _rf_dma_end_ = .;
     } > RAM
 
-    /* Keep a 16 KiB SVC stack and 1 KiB IRQ stack at the top of SRAM. */
-    _svc_stack_bottom = 0x0084BC00;
+    /* 20 KiB SVC stack with a 64-byte guard below it and a 1 KiB IRQ stack at
+     * the top of SRAM. The 4 KiB gap below the guard is margin, not stack. */
+    _min_static_gap_  = 4096;
+    _svc_stack_bottom = 0x0084AC00;
     _svc_stack_top    = 0x0084FC00;
+    _svc_stack_guard_end = _svc_stack_bottom;
+    _svc_stack_guard_start = _svc_stack_bottom - 64;
     _irq_stack_bottom = 0x0084FC00;
     _irq_stack_top    = 0x00850000;
     _stack_top = _svc_stack_top;
@@ -113,6 +123,10 @@ SECTIONS
 
     /* Product-owned flash partitions. Keep in sync with
      * `zigbee_plug_hardware::TLSR8258_512K_LAYOUT`. */
+    _aps_nv_start_ = 0x6C000;
+    _aps_nv_end_ = 0x6E000;
+    _gp_nv_start_ = 0x6E000;
+    _gp_nv_end_ = 0x70000;
     _child_nv_start_ = 0x70000;
     _child_nv_end_ = 0x72000;
     _app_nv_start_ = 0x72000;
@@ -145,10 +159,18 @@ SECTIONS
         "ERROR: .rf_dma overlaps the TLSR8258 I-cache tag/data reservation");
     _assert_dma_under_stack = ASSERT(_rf_dma_end_ <= _svc_stack_bottom,
         "ERROR: .rf_dma extends into the SVC stack region");
-    _assert_image_below_child_nv = ASSERT(_bin_size_ < _child_nv_start_,
-        "ERROR: firmware image must end before the child-table journal at 0x70000");
+    _assert_static_gap = ASSERT(
+        _svc_stack_guard_start >= _rf_dma_end_ + _min_static_gap_ &&
+        _svc_stack_guard_start >= _ebss + _min_static_gap_,
+        "ERROR: less than 4 KiB between static RAM and the SVC stack guard");
+    _assert_image_below_aps_nv = ASSERT(_bin_size_ < _aps_nv_start_,
+        "ERROR: firmware image must end before the APS-table journal at 0x6C000");
     _assert_partitions_ordered = ASSERT(
-        _child_nv_start_ <= _child_nv_end_
+        _aps_nv_start_ <= _aps_nv_end_
+        && _aps_nv_end_ == _gp_nv_start_
+        && _gp_nv_start_ <= _gp_nv_end_
+        && _gp_nv_end_ == _child_nv_start_
+        && _child_nv_start_ <= _child_nv_end_
         && _child_nv_end_ == _app_nv_start_
         && _app_nv_start_ <= _app_nv_end_
         && _app_nv_end_ == _security_nv_start_

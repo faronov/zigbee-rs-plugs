@@ -11,15 +11,22 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use plug_router_app::MeterFault;
 use tlsr8258_hal::gpio::Pin;
-use tlsr8258_hal::timer;
+use tlsr8258_hal::{timer, watchdog};
 use zigbee_plug_controller::{
-    ButtonAction, ButtonGesture, NetworkStatus, button_action, status_led_on,
+    ButtonAction, ButtonGesture, MAX_SAFETY_PASS_GAP_MS, NetworkStatus, SafetyHeartbeat,
+    button_action, status_led_on,
 };
 use zigbee_plug_core::TickMillis;
 
 const TIMER_PERIOD_MS: u32 = 10;
 const BUTTON_DEBOUNCE_MS: u32 = 30;
 const FACTORY_RESET_HOLD_MS: u32 = 4_000;
+/// Hardware watchdog period. The service IRQ feeds it every 10 ms; the longest
+/// legitimate gap is one flash sector erase with interrupts masked, well below
+/// a second.
+const WATCHDOG_PERIOD_MS: u32 = 4_000;
+const WATCHDOG_CLOCK_MHZ: u32 = timer::TICKS_PER_MS / 1_000;
+const _: () = assert!(watchdog::capture_value(WATCHDOG_PERIOD_MS, WATCHDOG_CLOCK_MHZ).is_ok());
 
 const RELAY_REQUEST_NONE: u8 = 0;
 const RELAY_REQUEST_OFF: u8 = 1;
@@ -42,6 +49,7 @@ struct IsrState {
     read_button: ReadButton,
     gesture: ButtonGesture,
     clock: TickMillis,
+    heartbeat: SafetyHeartbeat,
     desired_relay_on: bool,
     applied_relay_on: bool,
     applied_led_on: bool,
@@ -57,8 +65,9 @@ static LOCAL_RELAY_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static ACKED_LOCAL_RELAY_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static FACTORY_RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CLEAR_TRIP_REQUESTED: AtomicBool = AtomicBool::new(false);
-static NETWORK_JOINED: AtomicBool = AtomicBool::new(false);
+static COMMISSIONED: AtomicBool = AtomicBool::new(false);
 static COMMISSIONING_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SAFETY_PASS: AtomicBool = AtomicBool::new(false);
 static METER_TIMEOUT_ARMED: AtomicBool = AtomicBool::new(false);
 static METER_TIMEOUT_DEADLINE_MS: AtomicU32 = AtomicU32::new(0);
 static METER_TIMEOUT_KIND: AtomicU8 = AtomicU8::new(METER_FAULT_NONE);
@@ -88,6 +97,7 @@ pub fn init(
         gesture: ButtonGesture::new(BUTTON_DEBOUNCE_MS, FACTORY_RESET_HOLD_MS),
         clock: TickMillis::new(timer::TICKS_PER_MS, initial_ticks)
             .expect("Timer1 has a nonzero tick rate"),
+        heartbeat: SafetyHeartbeat::new(0, MAX_SAFETY_PASS_GAP_MS),
         desired_relay_on: initial_relay_on,
         applied_relay_on: initial_relay_on,
         applied_led_on: false,
@@ -111,9 +121,27 @@ pub fn init(
     timer::set_timer1_capture_ticks(next);
     INITIALIZED.store(true, Ordering::Release);
     timer::set_timer1_irq_enable(true);
+    // The radio driver masks the CPU interrupt enable at start and sets it only
+    // once the node is a running router. Without this, the button, the LED and
+    // the meter deadline would be dead while a factory-new plug searches.
+    // SAFETY: every enabled source has its handler and state in place: Timer1
+    // here, the BL0937 capture since its construction, and the radio masks its
+    // own sources until it arms them.
+    unsafe { tlsr8258_hal::mmio::w8(tlsr8258_hal::mmio::REG_IRQ_EN, 1) };
+
+    // From here on only the service IRQ feeds the watchdog. The interval is
+    // checked at compile time.
+    let _ = watchdog::set_interval_ms(WATCHDOG_PERIOD_MS, WATCHDOG_CLOCK_MHZ);
+    watchdog::feed();
+    watchdog::start();
 }
 
 /// Service Timer1 from the shared TLSR8258 interrupt vector.
+///
+/// Out of line so it stays in flash: inlined into the vector it would occupy
+/// RAM code, and unlike the radio's ACK path it has no turnaround to meet.
+/// Interrupts are masked during flash erase/program, so XIP is always safe.
+#[inline(never)]
 pub fn handle_timer_irq() {
     if !timer::timer1_irq_pending() {
         return;
@@ -166,11 +194,11 @@ pub fn handle_timer_irq() {
     }
 
     let pressed = (state.read_button)(&state.button);
-    let joined = NETWORK_JOINED.load(Ordering::Acquire);
+    let commissioned = COMMISSIONED.load(Ordering::Acquire);
     let action = state
         .gesture
         .sample(now_ms, pressed)
-        .map(|gesture| button_action(gesture, safety_tripped, joined));
+        .map(|gesture| button_action(gesture, safety_tripped, commissioned));
     match action {
         Some(ButtonAction::ClearTrip) => {
             CLEAR_TRIP_REQUESTED.store(true, Ordering::Release);
@@ -214,6 +242,15 @@ pub fn handle_timer_irq() {
         (state.set_led)(&state.led, led_on);
         state.applied_led_on = led_on;
     }
+
+    // Last, so the watchdog is only fed after the meter deadline, the inhibits
+    // and the relay level were applied, and only while the main loop keeps
+    // completing its own metering and protection pass.
+    let pass_completed = SAFETY_PASS.load(Ordering::Acquire);
+    SAFETY_PASS.store(false, Ordering::Release);
+    if state.heartbeat.may_feed(now_ms, pass_completed) {
+        watchdog::feed();
+    }
 }
 
 pub fn request_relay(on: bool) {
@@ -239,10 +276,16 @@ pub fn set_network_status(status: NetworkStatus) {
     NETWORK_STATUS.store(status as u8, Ordering::Release);
 }
 
-/// Publish whether the node is joined so a short press toggles the relay
-/// (joined) or requests Network Steering (not joined).
-pub fn set_network_joined(joined: bool) {
-    NETWORK_JOINED.store(joined, Ordering::Release);
+/// Publish whether the node belongs to a network, reachable or not, so a
+/// short press toggles the relay (commissioned) or requests Network Steering
+/// (factory-new).
+pub fn set_commissioned(commissioned: bool) {
+    COMMISSIONED.store(commissioned, Ordering::Release);
+}
+
+/// The main loop serviced the meter and evaluated the protection.
+pub fn note_safety_pass() {
+    SAFETY_PASS.store(true, Ordering::Release);
 }
 
 pub fn take_commissioning_requested() -> bool {
@@ -354,7 +397,13 @@ pub fn force_relay_off_sync() {
     });
 }
 
+/// Terminal fault: relay off, fault LED on, until the next power cycle.
+///
+/// The watchdog is stopped on purpose. A reset would restore the previous
+/// relay state, and a persistent fault would then switch the load on and off
+/// forever.
 pub fn enter_fault() -> ! {
+    watchdog::stop();
     set_safety_tripped(true);
     set_network_status(NetworkStatus::Fault);
     force_relay_off_sync();

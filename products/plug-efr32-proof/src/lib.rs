@@ -1,9 +1,8 @@
 //! Development-only EFR32MG21 smart-plug proof product.
 //!
 //! The shared `ZigbeePlug`, `PlugController`, and `plug-router-app` behavior
-//! are unchanged. Because `Efr32s2Mac` does not implement `ParentMacDriver`,
-//! this product selects a conformant receiver-on End Device role rather than
-//! advertising unsupported Router capability. It allocates no child journal.
+//! are unchanged. This product selects a conformant receiver-on End Device role,
+//! advertises no Router capability and allocates no child journal.
 //!
 //! This is not a mains-qualified or metering-qualified product.
 

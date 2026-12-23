@@ -36,11 +36,18 @@ pub trait LocalControl {
 
     fn take_factory_reset_requested(&mut self) -> bool;
 
-    /// Publish whether the node is currently joined.
+    /// Publish whether the node belongs to a network, reachable or not.
     ///
     /// The button service uses it to decide whether a short press toggles
-    /// the relay (joined) or requests commissioning (not joined).
-    fn set_network_joined(&mut self, joined: bool);
+    /// the relay (commissioned) or requests commissioning (factory-new). A
+    /// commissioned plug that lost its network must still switch locally.
+    fn set_commissioned(&mut self, commissioned: bool);
+
+    /// The main loop completed one safety pass: a meter service, then the
+    /// protection evaluation, then the relay reconciliation. Platforms with a
+    /// watchdog feed it only while these keep arriving
+    /// (`zigbee_plug_controller::SafetyHeartbeat`).
+    fn note_safety_pass(&mut self);
 
     /// Consume a short press that asked the network frontend to start
     /// Network Steering.

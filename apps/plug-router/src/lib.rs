@@ -17,6 +17,8 @@
 
 mod app;
 mod capabilities;
+#[cfg(feature = "green-power")]
+mod green_power;
 mod meter;
 mod persistence;
 mod status;
@@ -27,6 +29,8 @@ pub use app::{
     AlwaysOnEndDevicePlugApp, CommissioningRequestOutcome, PlugRouterError, PlugStepOutcome,
 };
 pub use capabilities::{LocalControl, LocalRelaySelection, PlugClock, RelayCommand};
+#[cfg(feature = "green-power")]
+pub use green_power::declare_green_power_endpoint;
 pub use meter::{
     MeterFault, MeterHealthPolicy, MeterSafetyState, MeterService, MeterServiceOutcome,
 };

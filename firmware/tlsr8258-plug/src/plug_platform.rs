@@ -20,16 +20,6 @@ impl TlsrClock {
             .expect("Timer0 has a nonzero tick rate"),
         }
     }
-
-    #[cfg(any(
-        feature = "tz3000-gjnozsaz-1m",
-        feature = "tz3000-gjnozsaz-512k",
-        feature = "tz3000-w0qqde0g",
-        feature = "tz3000-zloso4jk",
-    ))]
-    pub fn millis(&mut self) -> u32 {
-        self.now_ms()
-    }
 }
 
 impl PlugClock for TlsrClock {
@@ -66,8 +56,12 @@ impl LocalControl for TlsrLocalControl {
         local_control::take_factory_reset_requested()
     }
 
-    fn set_network_joined(&mut self, joined: bool) {
-        local_control::set_network_joined(joined);
+    fn set_commissioned(&mut self, commissioned: bool) {
+        local_control::set_commissioned(commissioned);
+    }
+
+    fn note_safety_pass(&mut self) {
+        local_control::note_safety_pass();
     }
 
     fn take_commissioning_requested(&mut self) -> bool {
