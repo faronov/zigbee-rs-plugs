@@ -117,10 +117,12 @@ impl Control {
                         voltage_mv: reading.measurement.voltage_mv,
                         current_ma: reading.measurement.current_ma,
                         active_power_mw: reading.measurement.active_power_mw,
+                        suspect: reading.suspect,
                     },
                 );
             }
-            LinkEvent::Implausible(_) => self.service.guard_mut().on_implausible(),
+            LinkEvent::Implausible(_) => self.service.guard_mut().on_implausible(false),
+            LinkEvent::Broken(_) => self.service.guard_mut().on_implausible(true),
             LinkEvent::Lost => self.service.guard_mut().on_lost(),
             LinkEvent::Idle => {}
         }
@@ -325,18 +327,27 @@ impl LocalControl for TlsrLocalControl {
     }
 }
 
-/// Terminal fault: relay off, fault LED on, until the next power cycle.
+/// Fatal error: relay off, fault LED on, and a restart by the watchdog.
 ///
-/// The watchdog is stopped on purpose: the cause is still there after a
-/// restart, and the plug would only switch the load on and off.
+/// The mark makes that restart keep the relay open, whatever is stored, and
+/// store this before anything else. So this needs no flash write, which would
+/// neither fit on every stack that can panic nor be safe after an overflow.
+/// Every such restart counts towards `MAX_WATCHDOG_RESETS`.
+///
+/// Without a running control interrupt, or without a mark, the plug halts.
 pub fn enter_fault() -> ! {
-    watchdog::stop();
     mmio::with_irqs_disabled(|| {
+        watchdog::stop();
         if INITIALIZED.load(Ordering::Acquire) {
             // SAFETY: interrupts are masked, and nothing runs after this.
             let control = unsafe { &mut *core::ptr::addr_of_mut!(CONTROL).cast::<Control>() };
             board::set_relay(&control.relay, false);
             board::set_led(&control.led, true);
+            if write_mark(RetainedMark::OTHER) {
+                let _ = watchdog::set_interval_ms(WATCHDOG_PERIOD_MS, WATCHDOG_CLOCK_MHZ);
+                watchdog::feed();
+                watchdog::start();
+            }
         }
         loop {
             core::hint::spin_loop();

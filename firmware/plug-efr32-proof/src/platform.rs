@@ -13,8 +13,12 @@ use plug_efr32_proof::storage::ApplicationFlash;
 use plug_router_app::{LocalControl, PlugClock};
 use router_app::Supervisor;
 use zigbee_plug_controller::ControlService;
+use zigbee_plug_core::Fault;
 
 const SERVICE_PERIOD_MS: u32 = 10;
+/// Pause between two attempts to write a flash that refuses; its length does
+/// not matter.
+const RETRY_CYCLES: u32 = 100_000;
 
 struct Control {
     relay: RelayOutput,
@@ -106,7 +110,7 @@ impl LocalControl for EfrLocalControl {
     }
 }
 
-/// Terminal fault: relay off, fault LED on.
+/// Terminal fault: relay off, fault LED on, and no restart closes the relay.
 pub fn enter_fault() -> ! {
     cortex_m::interrupt::free(|_| {
         if INITIALIZED.load(Ordering::Acquire) {
@@ -114,6 +118,13 @@ pub fn enter_fault() -> ! {
             let control = unsafe { &mut *core::ptr::addr_of_mut!(CONTROL).cast::<Control>() };
             control.relay.set_energized(false);
             control.led.set(true);
+            // No watchdog and no retained mark here, so this stores itself that
+            // no restart may close the relay.
+            control.service.guard_mut().latch(Fault::Storage);
+            while control.service.stored().fault.is_none() {
+                control.service.secure(0);
+                cortex_m::asm::delay(RETRY_CYCLES);
+            }
         }
         loop {
             cortex_m::asm::wfi();

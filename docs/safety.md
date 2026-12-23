@@ -90,11 +90,14 @@ another press or command. The setting is `StartUpOnOff`; without a mention it is
 | Voltage below its limit for 5 s | opens, fault |
 | Meter silent for 10 s | opens, fault |
 | Meter contradicts itself three times in a row | opens, fault |
+| Meter confirmed as broken | opens, fault |
+| On, but the flash cannot be written | stays open, fault |
 | On after a fault, before the button was pressed | stays open, fault |
 | On for a limited time ends while the main loop hangs | opens |
 | Power returns: was closed for 10 s or longer | closes |
 | Power returns: the supply sagged before it failed | closes |
-| Power returns: failed again before or just after the relay closed | closes |
+| Power returns: failed again while the relay waited for the meter | closes |
+| Power returns: failed again within 10 s after the relay closed | stays open |
 | Power returns: was off | stays open |
 | Power returns: switched off by button while the main loop hung | stays open |
 | Power returns: an On was accepted, but the relay never closed | stays open |
@@ -106,9 +109,13 @@ another press or command. The setting is `StartUpOnOff`; without a mention it is
 | Power returns: the stored state is lost | stays open, fault |
 | Power returns, setting off | stays open |
 | Power returns, setting on: was off | closes |
+| Power returns, setting on: failed within 10 s after the relay closed | stays open |
 | Power returns, setting toggle: was off | closes |
 | Power returns, setting toggle: was on | stays open |
 | Power returns, setting on: a fault is latched | stays open, fault |
+| Power returns: the setting changed to off just before the main loop hung | stays open |
+| Power returns: switched off while the flash refused, then a fatal error | stays open |
+| Restart after a fatal error, with any setting | stays open |
 | Watchdog reset: was closed and nothing was wrong | closes |
 | Watchdog reset: any limit was exceeded, also under-voltage | stays open |
 | Watchdog reset: switched off by button since | stays open |
@@ -119,6 +126,7 @@ another press or command. The setting is `StartUpOnOff`; without a mention it is
 | Watchdog reset, setting on: was off | stays open |
 | Watchdog reset, setting on: was closed and nothing was wrong | closes |
 | Watchdog reset, setting toggle | stays open |
+| Watchdog reset: the setting changed to off just before the main loop hung | stays open |
 | Watchdog reset, setting off | stays open |
 | Third watchdog reset without an hour of healthy running between | stays open, fault |
 
@@ -127,36 +135,61 @@ older than three seconds. A lost answer starts the row again. After a restart
 the plug waits for them for up to 10 minutes, so a grid that returns weak does
 not leave a freezer off for good; a command waits 10 s.
 
+**Closing uses up the permission to close again.** The stored state stops
+allowing a restart before the contact closes, and allows one again after 10 s of
+healthy running. So a load whose start makes the supply collapse is connected
+once, not in an endless loop. Waiting with the relay open uses up nothing. The
+price: if the power fails twice in a row, with the second failure less than 10 s
+after the load came back, the plug stays off until someone switches it on. With
+"on" or "toggle" that lasts for one restart, because the next record says "off"
+and these settings then close the relay again.
+
 A violation lasts from its first bad reading until two good ones in a row, and
 one clock counts for all limits. With the relay open nothing latches: an
 over-voltage at night does not leave a plug dead that was off anyway.
 
 ### When a reading counts as false
 
-A frame with a good checksum can still be wrong. It is rejected if
+A frame with a good checksum can still be wrong.
 
-- its power exceeds voltage times current, or comes with the chip's "no load"
-  flag;
-- the mains frequency is outside 45 to 65 Hz;
-- the fast current is more than twice the RMS current plus 2 A, in five frames
-  in a row. This finds a dead current channel within 5 s;
-- the energy counter and the measured power differ by more than a factor of
-  three over 7.5 Wh. That is 8 s at 3.4 kW and 4.5 minutes at 100 W. Frames
-  further apart than 2.5 s are left out, and ten frames without load start the
-  comparison again;
-- it is the eighth in a row with the same value in every register. The voltage
-  register resolves 63 uV and always moves on a live supply. This assumption
-  needs confirmation on hardware.
+| Finding | One frame | Relay opens |
+|---|---|---|
+| Power above voltage times current, or together with the chip's "no load" flag | rejected | third in a row |
+| Mains frequency outside 45 to 65 Hz | rejected | third in a row |
+| Fast current above twice the RMS current plus 2 A | suspect | fifth in a row, within 4 s |
+| Same value in every register as in the frames before | suspect from the third | eighth in a row |
 
-A low power factor, a half-wave load, an inrush and a load that switches stay
-valid. A load of a few watts behind a dead channel is found late or not at all.
+A suspect frame may be true: an inrush looks like that. Its values still count
+against the limits, but it never helps to close the relay, and the plug is not
+"healthy" while it lasts.
+
+After a suspect fast current the next request comes earlier, by 130 ms more each
+time. A heater that switches in step with the requests would otherwise look the
+same in every frame.
+
+**The energy counter is not used for protection.** One power sample a second says
+nothing about a load that switches in between: a healthy 2 kW heater that runs
+0.4 s in every 2 s can read 0 W in every frame while the counter runs.
+
+`plug-controller/tests/metering.rs` runs burst-controlled heaters, thermostats,
+starting motors, dimmers and half-wave loads, at many phases, on a model of the
+chip that integrates their waveforms. None of them opens the relay. The model
+follows the datasheet; no real BL0942 was measured.
+
+**Not detected:** a chip whose RMS current, fast current and power all read zero
+while its counter runs. Also a dead current channel with a load below about 2 A,
+because the fast current then stays under its offset.
+
+That the voltage register always moves on a live supply is an assumption. It
+needs confirmation on hardware.
 
 ## The start-up setting
 
 `StartUpOnOff` (OnOff cluster, attribute `0x4003`) is the standard attribute:
 `0x00` off, `0x01` on, `0x02` toggle, `0xFF` previous. It covers every restart,
-after a power cut and after a hang. A change is stored within 10 s and applies
-from the next start. A factory reset, and the Basic cluster's reset command,
+after a power cut and after a hang. A change applies
+from the next start. One that forbids closing is stored before the next network
+step; one that allows it within 10 s. A factory reset, and the Basic cluster's reset command,
 return it to "previous". A stored value that is not one of the four means off.
 
 No quirk or converter is needed, because the firmware reports its own names:
@@ -179,10 +212,14 @@ Relay state, fault, watchdog resets, setting and energy are one checksummed
   or voltage limit, and a relay state that is no longer true each clear bits in
   the newest record. That is one short program operation, within one interrupt
   (10 ms), whatever the main loop is doing. Any cleared bit counts, so a cut in
-  the middle inhibits too.
+  the middle inhibits too. The same happens before the relay closes.
 - **The main loop records.** "Closed" is stored only after the relay was closed
-  for 10 s without any trouble. Ordinary changes are at least 10 s apart; faults
+  for 10 s without any trouble. A change that allows a restart to close the relay
+  comes at least 10 s after the last record. Faults, and changes that forbid it,
   do not wait. Energy is stored once a minute.
+- **What the flash holds decides.** Every write is read back. If that fails, the
+  next attempt reads first: a word is never programmed twice, and a record that
+  could not be verified is withdrawn too if it turns out to be whole.
 - **A lost record is a fault.** Each record marks its predecessor as replaced. If
   the newest one becomes unreadable, the plug does not go back to an older one.
 
@@ -192,7 +229,8 @@ the first bit is programmed, the relay closes once more after three good
 readings. A cut at any later point inhibits; the tests try every bit. The next
 trip is stored like any other, so this does not repeat by itself.
 
-If the flash cannot store an inhibit for half a second, the relay opens.
+If the flash cannot store an inhibit for half a second, the relay opens. If it
+cannot be written at all, the relay never closes.
 
 Every reset without a power cycle counts as a watchdog reset, also one from a
 programmer. The third in an hour needs a press of the button.
@@ -218,9 +256,19 @@ enforced the protection:
 A meter that never answers does not cause resets. The relay stays open, the
 fault LED is on, and the plug keeps routing.
 
-A terminal error (panic, storage or stack failure) stops the watchdog on
-purpose and keeps the relay off until the next power cycle. Its cause would
-still be there after a restart.
+A fatal error (panic, storage or stack failure) opens the relay, sets the
+retained mark to "not clean" and lets the watchdog restart the chip after 4 s.
+Because of the mark the relay stays open, whatever is stored, and the restart
+stores that before anything else. If the flash refuses, the relay stays open and
+the interrupt keeps trying; the main loop then runs into the same error, and the
+plug restarts until the flash works. The third restart without an hour of healthy
+running latches a fault. Nothing is written in the error handler itself.
+
+One case is left: the flash refuses to store an Off, and the power fails before a
+later attempt succeeds. If the flash then works again, the old record closes the
+relay.
+
+An error before the control interrupt runs halts the plug with the relay open.
 
 ## Identity
 
@@ -247,7 +295,7 @@ hardware:
   operation;
 - unplug or stall the meter interface and prove that the relay opens;
 - log an hour of frames at zero load and at a steady load, and confirm that no
-  frame is judged implausible;
+  frame is judged implausible or suspect;
 - measure relay timing and current/voltage protection against calibrated
   equipment before attaching a real load.
 
@@ -263,8 +311,8 @@ the behaviour is not hardware access. Nothing here is proven on hardware.
 | Restore only after a plausible meter reading | present | three in a row; never after a fault, see the table |
 | Restore only after a valid pin configuration | not applicable | pins are fixed per product; needed before any wireless installation |
 | Over-current at 16 A or less, latched, no retry | present | asserted at compile time for every product; survives a power cycle |
-| Relay off when the meter is silent or contradicts itself | present | 10 s, or three readings |
-| Relay off on a fatal error | present | stays off until the next power cycle |
+| Relay off when the meter is silent or contradicts itself | present | 10 s, or three to eight readings, see above |
+| Relay off on a fatal error | present | restarts with the relay open |
 | Watchdog fed only after metering and protection | present | see above |
 | Voltage limits | different | fixed at 180 V and 260 V; stock uses 85 V and 260 or 265 V |
 | Limits adjustable within safe bounds | left out | they are fixed on purpose |

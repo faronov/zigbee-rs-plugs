@@ -12,6 +12,10 @@
 //! So a trip is durable within one interrupt, in any order of events, and a
 //! power cut in the middle of it can only leave more inhibited, not less.
 //!
+//! What the flash holds decides, not what a driver call returned. Every program
+//! operation is read back. If that fails, the next call reads first and never
+//! programs the same word twice.
+//!
 //! An append cannot lose a withdrawal either: until the new slot verifies, the
 //! old one with its cleared fields stays the newest. Afterwards the old slot is
 //! marked as replaced. If the newest slot is lost later, that mark tells it
@@ -71,6 +75,17 @@ impl StartUp {
             _ => Self::Off,
         }
     }
+
+    /// Whether a restart closes the relay, given its stored state. `Unsettled`
+    /// never does, whatever the setting.
+    const fn closes(self, relay: StoredRelay) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On => !matches!(relay, StoredRelay::Unsettled),
+            Self::Toggle => matches!(relay, StoredRelay::Open),
+            Self::Previous => matches!(relay, StoredRelay::Closed),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +115,11 @@ impl PlugState {
         start_up: StartUp::Off,
         energy_uwh: 0,
     };
+
+    /// Whether the next power-on closes the relay.
+    pub const fn restores(&self) -> bool {
+        self.fault.is_none() && self.start_up.closes(self.relay)
+    }
 
     fn encode(self, sequence: u32) -> [u8; RECORD] {
         let mut bytes = [0; RECORD];
@@ -179,8 +199,9 @@ pub struct StateLog<F> {
     flash: F,
     /// Slot index of the newest record, over both sectors.
     newest: Option<u32>,
-    /// The newest record is marked as replaced: its successor is lost.
-    replaced: bool,
+    /// A slot that was programmed and could not be read back yet. It may hold
+    /// the newest record.
+    unread: Option<u32>,
     sequence: u32,
     state: PlugState,
 }
@@ -200,7 +221,7 @@ impl<F: NorFlash> StateLog<F> {
         let mut log = Self {
             flash,
             newest: None,
-            replaced: false,
+            unread: None,
             sequence: 0,
             state: PlugState::NEW,
         };
@@ -226,7 +247,6 @@ impl<F: NorFlash> StateLog<F> {
             Some((index, slot)) => {
                 log.newest = Some(index);
                 log.sequence = slot.sequence;
-                log.replaced = slot.replaced;
                 log.state = if slot.replaced {
                     // Its successor was stored and cannot be read any more.
                     PlugState {
@@ -241,10 +261,8 @@ impl<F: NorFlash> StateLog<F> {
             None => log.state = PlugState::LOST,
         }
         // Finish an append that was cut before this last step.
-        if let Some((index, slot)) = before
-            && !slot.replaced
-        {
-            log.clear_bits(index, REPLACED, [0; FIELD])?;
+        if let Some((index, _)) = before {
+            log.mark_replaced(index);
         }
         Ok(log)
     }
@@ -260,26 +278,51 @@ impl<F: NorFlash> StateLog<F> {
 
     /// Append `state` and verify it.
     pub fn store(&mut self, state: PlugState) -> Result<(), StorageError> {
+        self.read_back()?;
         let sequence = self.sequence.checked_add(1).ok_or(StorageError)?;
-        let record = state.encode(sequence);
         let index = self.free_slot()?;
-        if self.program(index * SLOT as u32, &record).is_err()
-            || self.read(index)?[..RECORD] != record
-        {
-            return Err(StorageError);
+        self.unread = Some(index);
+        self.program(index * SLOT as u32, &state.encode(sequence))?;
+        self.read_back()?;
+        if self.newest == Some(index) && self.state == state {
+            Ok(())
+        } else {
+            Err(StorageError)
         }
-        let old = self.newest.replace(index);
-        let already_marked = core::mem::replace(&mut self.replaced, false);
-        self.sequence = sequence;
-        self.state = state;
-        match old {
-            Some(old) if !already_marked => self.clear_bits(old, REPLACED, [0; FIELD]),
-            _ => Ok(()),
+    }
+
+    /// Find out what the last append left in its slot. Nothing else may happen
+    /// before: a withdrawal must reach the record that a restart would find.
+    fn read_back(&mut self) -> Result<(), StorageError> {
+        if let Some(old) = self.adopt()? {
+            self.mark_replaced(old);
         }
+        Ok(())
+    }
+
+    /// Take over the unread slot if its record is whole. Returns the slot that
+    /// was the newest before.
+    ///
+    /// Out of line: the interrupt's stack holds the slot only while this runs,
+    /// not during the program operation that follows.
+    #[inline(never)]
+    fn adopt(&mut self) -> Result<Option<u32>, StorageError> {
+        let Some(index) = self.unread else {
+            return Ok(None);
+        };
+        let bytes = self.read(index)?;
+        self.unread = None;
+        // Used up, also by a record that is not whole.
+        self.sequence += 1;
+        Ok(Slot::decode(&bytes).and_then(|slot| {
+            self.state = slot.state;
+            self.newest.replace(index)
+        }))
     }
 
     /// The stored relay state is no longer true.
     pub fn withdraw_relay(&mut self) -> Result<(), StorageError> {
+        self.read_back()?;
         if let Some(index) = self.newest
             && self.state.relay != StoredRelay::Unsettled
         {
@@ -292,6 +335,7 @@ impl<F: NorFlash> StateLog<F> {
     /// The relay must stay open after a restart. The first fault stays until
     /// the next [`store`](Self::store).
     pub fn inhibit(&mut self, fault: Fault) -> Result<(), StorageError> {
+        self.read_back()?;
         if self.state.fault.is_none()
             && let Some(index) = self.newest
         {
@@ -301,6 +345,12 @@ impl<F: NorFlash> StateLog<F> {
         self.state.relay = StoredRelay::Unsettled;
         self.state.fault.get_or_insert(fault);
         Ok(())
+    }
+
+    /// A failure is left to the next start, which repeats this. The mark only
+    /// matters if the newest record is damaged as well.
+    fn mark_replaced(&mut self, index: u32) {
+        let _ = self.clear_bits(index, REPLACED, [0; FIELD]);
     }
 
     /// The slot after the newest, or the first of the other sector, erased.
@@ -339,6 +389,8 @@ impl<F: NorFlash> StateLog<F> {
             .map_err(|_| StorageError)
     }
 
+    /// Any cleared bit counts, also one from an attempt that failed. So this
+    /// reads first, and programs a word only while it is erased.
     fn clear_bits(
         &mut self,
         index: u32,
@@ -346,14 +398,20 @@ impl<F: NorFlash> StateLog<F> {
         value: [u8; FIELD],
     ) -> Result<(), StorageError> {
         let offset = index * SLOT as u32 + field;
-        self.program(offset, &value)?;
-        let mut stored = [ERASED; FIELD];
+        if self.is_erased(offset)? {
+            self.program(offset, &value)?;
+            if self.is_erased(offset)? {
+                return Err(StorageError);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_erased(&mut self, offset: u32) -> Result<bool, StorageError> {
+        let mut stored = [0; FIELD];
         self.flash
             .read(offset, &mut stored)
             .map_err(|_| StorageError)?;
-        if stored == [ERASED; FIELD] {
-            return Err(StorageError);
-        }
-        Ok(())
+        Ok(stored == [ERASED; FIELD])
     }
 }

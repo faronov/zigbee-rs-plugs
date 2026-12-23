@@ -35,7 +35,7 @@ explicitly enable parent capability.
 ## Required core revision and toolchain
 
 The manifests fetch the core crates from immutable `zigbee-rs` revision
-[`51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25`](https://github.com/faronov/zigbee-rs/tree/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25);
+[`ebafbd9d49efd7787b19ff6676e675f1df325971`](https://github.com/faronov/zigbee-rs/tree/ebafbd9d49efd7787b19ff6676e675f1df325971);
 no adjacent checkout is required.
 
 Firmware builds require the modern-tc32
@@ -127,14 +127,14 @@ replace the stock bootloader.
 
 ## Current measured builds
 
-Local measurements of 2026-12-23 with zigbee-rs core `51931cc`,
+Local measurements of 2026-12-23 with zigbee-rs core `ebafbd9`,
 `tc32-1.98.1-20261003-31a272` and LLVM tail merging. Every entry passed all
 gates. They are build evidence, not release identifiers or hardware proof.
 
 | Product | Image | Headroom to `0x6C000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
 |---|---:|---:|---:|---:|---:|
-| `tz3000-w0qqde0g` | 306,616 B | 135,752 B | 3,268 B | 38,500 B | **1,372 B** |
-| `tz3000-gjnozsaz-1m` | 306,616 B | 135,752 B | 3,268 B | 38,500 B | **1,372 B** |
+| `tz3000-w0qqde0g` | 307,084 B | 135,284 B | 3,268 B | 38,484 B | **1,388 B** |
+| `tz3000-gjnozsaz-1m` | 307,084 B | 135,284 B | 3,268 B | 38,484 B | **1,388 B** |
 
 Static RAM counts from `0x840000` and includes the RAM code, the 2,304 B
 instruction cache, all long-lived objects and the radio DMA buffers. Above it
@@ -226,7 +226,7 @@ The linked-image gate proves that every product image contains:
 `scripts/tlsr8258-firmware.sh` also fails the build if the SRAM-resident flash
 routines call into flash, if less than 4 KiB separates static RAM from the
 stack guard, or if a statically analyzed call chain outgrows its budget. The
-worst chain is 13,768 B of the 20,480 B stack, and 532 B of the 1 KiB interrupt
+worst chain is 13,768 B of the 20,480 B stack, and 548 B of the 1 KiB interrupt
 stack, including the flash voltage guard. This is a static bound; no
 stack-paint measurement exists.
 

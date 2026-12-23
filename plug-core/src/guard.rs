@@ -4,7 +4,9 @@
 //! and a steady tick, and neither depends on the main loop: Zigbee scans and
 //! joins block that for tens of seconds.
 //!
-//! - The relay closes only on fresh, consistent readings inside the limits.
+//! - The relay closes only on fresh, consistent readings inside the limits, and
+//!   only when its owner confirms that the stored state allows it
+//!   ([`SafetyGuard::close_now`]).
 //! - A violation opens it after the trip delay, counted from the first bad
 //!   reading, whatever the main loop is doing.
 //! - Silence or contradictory readings open it too.
@@ -21,7 +23,8 @@ pub const SAFE_READINGS: u8 = 3;
 /// Readings inside the limits that end a violation. A load that hovers around
 /// a limit must not restart the trip delay with every good reading.
 const CLEAN_READINGS: u8 = 2;
-/// Contradictory readings in a row that count as a broken meter.
+/// Contradictory readings in a row that count as a broken meter, unless the
+/// meter link already confirmed it.
 const IMPLAUSIBLE_READINGS: u8 = 3;
 /// A closing relay needs a reading no older than this.
 const FRESH_MS: u32 = 3_000;
@@ -80,6 +83,9 @@ pub struct Reading {
     pub voltage_mv: u32,
     pub current_ma: u32,
     pub active_power_mw: i32,
+    /// Something in the reading is odd, but may still be true: an inrush, for
+    /// example. Limits apply to it, but it never helps to close the relay.
+    pub suspect: bool,
 }
 
 /// Limits exceeded without a break since `since_ms`.
@@ -107,6 +113,8 @@ pub struct SafetyGuard {
     last_reading_ms: u32,
     safe_readings: u8,
     implausible_readings: u8,
+    /// The last reading was suspect.
+    suspect: bool,
     /// Last moment that was not healthy.
     trouble_ms: u32,
     closed_ms: u32,
@@ -125,6 +133,7 @@ impl SafetyGuard {
             last_reading_ms: now_ms.wrapping_sub(FRESH_MS),
             safe_readings: 0,
             implausible_readings: 0,
+            suspect: false,
             trouble_ms: now_ms,
             closed_ms: now_ms,
         }
@@ -176,10 +185,10 @@ impl SafetyGuard {
             && self.healthy_ms(now_ms) >= SETTLED_MS
     }
 
-    /// The relay is closed, the meter answers, and no limit of any kind is
-    /// exceeded.
+    /// The relay is closed, the meter answers without anything odd, and no
+    /// limit of any kind is exceeded.
     pub const fn is_clean(&self, now_ms: u32) -> bool {
-        self.relay_on && self.healthy_now(now_ms)
+        self.relay_on && !self.suspect && self.healthy_now(now_ms)
     }
 
     /// How long the meter has worked without a violation or a fault.
@@ -203,8 +212,13 @@ impl SafetyGuard {
     pub const fn on_reading(&mut self, now_ms: u32, reading: Reading) {
         self.last_reading_ms = now_ms;
         self.implausible_readings = 0;
+        self.suspect = reading.suspect;
         let Some(fault) = self.config.violation(reading) else {
-            self.safe_readings = self.safe_readings.saturating_add(1);
+            self.safe_readings = if reading.suspect {
+                0
+            } else {
+                self.safe_readings.saturating_add(1)
+            };
             if self.safe_readings >= CLEAN_READINGS {
                 self.violation = None;
             }
@@ -232,10 +246,15 @@ impl SafetyGuard {
         });
     }
 
-    /// A reading arrived that cannot be true.
-    pub const fn on_implausible(&mut self) {
+    /// A reading arrived that cannot be true. `confirmed`: the meter link has
+    /// watched this for several readings already, so the relay opens at once.
+    pub const fn on_implausible(&mut self, confirmed: bool) {
         self.safe_readings = 0;
-        self.implausible_readings = self.implausible_readings.saturating_add(1);
+        self.implausible_readings = if confirmed {
+            IMPLAUSIBLE_READINGS
+        } else {
+            self.implausible_readings.saturating_add(1)
+        };
         if self.relay_on && self.implausible_readings >= IMPLAUSIBLE_READINGS {
             self.latch(Fault::MeterImplausible);
         }
@@ -247,7 +266,7 @@ impl SafetyGuard {
         self.safe_readings = 0;
     }
 
-    /// Enforce every deadline.
+    /// Enforce every deadline. This only ever opens the relay.
     pub const fn tick(&mut self, now_ms: u32) {
         let silent_ms = now_ms.wrapping_sub(self.last_reading_ms);
         if silent_ms >= FRESH_MS {
@@ -270,16 +289,34 @@ impl SafetyGuard {
             self.trouble_ms = now_ms;
         }
 
-        if let Some(closing) = self.closing {
-            if self.may_close() {
-                self.close_now(now_ms);
-            } else if now_ms.wrapping_sub(closing.until_ms) <= i32::MAX as u32 {
-                self.closing = None;
-            }
+        if let Some(closing) = self.closing
+            && !self.may_close()
+            && now_ms.wrapping_sub(closing.until_ms) <= i32::MAX as u32
+        {
+            self.closing = None;
         }
     }
 
-    /// Switch the relay. `false` means an On was refused: a fault is latched,
+    /// The relay should close, and the meter allows it.
+    pub const fn is_ready_to_close(&self) -> bool {
+        self.closing.is_some() && self.may_close()
+    }
+
+    /// Close the relay if it [is ready](Self::is_ready_to_close).
+    ///
+    /// Before this call the stored state must stop saying that a restart may
+    /// close the relay. A load whose start makes the supply collapse would
+    /// otherwise be connected again and again.
+    pub const fn close_now(&mut self, now_ms: u32) {
+        if self.is_ready_to_close() {
+            self.closing = None;
+            self.relay_on = true;
+            self.closed_ms = now_ms;
+        }
+    }
+
+    /// Switch the relay: off at once, on as soon as it
+    /// [is ready](Self::is_ready_to_close). `false` means an On was refused: a fault is latched,
     /// a limit is exceeded, or the meter contradicts itself.
     pub const fn request(&mut self, now_ms: u32, on: bool) -> bool {
         if !on {
@@ -301,23 +338,12 @@ impl SafetyGuard {
     }
 
     const fn close(&mut self, now_ms: u32, wait_ms: u32, restores: bool) {
-        if self.relay_on {
-            return;
-        }
-        if self.may_close() {
-            self.close_now(now_ms);
-        } else {
+        if !self.relay_on {
             self.closing = Some(Closing {
                 until_ms: now_ms.wrapping_add(wait_ms),
                 restores,
             });
         }
-    }
-
-    const fn close_now(&mut self, now_ms: u32) {
-        self.closing = None;
-        self.relay_on = true;
-        self.closed_ms = now_ms;
     }
 
     /// Open the relay and hold it open until [`acknowledge`](Self::acknowledge).
@@ -397,6 +423,7 @@ mod tests {
         voltage_mv: 230_000,
         current_ma: 1_000,
         active_power_mw: 230_000,
+        suspect: false,
     };
     const OVERLOAD: Reading = Reading {
         current_ma: 20_000,
@@ -411,6 +438,7 @@ mod tests {
         voltage_mv: 170_000,
         current_ma: 20_000,
         active_power_mw: 3_000_000,
+        suspect: false,
     };
 
     struct Sim {
@@ -434,6 +462,7 @@ mod tests {
             let mut sim = Self::new();
             sim.run(3_000, Some(GOOD));
             assert!(sim.guard.request(sim.now_ms, true));
+            sim.guard.close_now(sim.now_ms);
             assert!(sim.guard.relay_on());
             sim
         }
@@ -448,6 +477,7 @@ mod tests {
                     self.guard.on_reading(self.now_ms, reading);
                 }
                 self.guard.tick(self.now_ms);
+                self.guard.close_now(self.now_ms);
             }
         }
     }
@@ -462,7 +492,21 @@ mod tests {
         assert!(sim.guard.relay_on());
 
         // A lost answer or a contradictory one starts the row again.
-        for spoil in [SafetyGuard::on_lost, SafetyGuard::on_implausible] {
+        let suspect = |guard: &mut SafetyGuard| {
+            guard.on_reading(
+                2_000,
+                Reading {
+                    suspect: true,
+                    ..GOOD
+                },
+            )
+        };
+        let spoils: [fn(&mut SafetyGuard); 3] = [
+            SafetyGuard::on_lost,
+            |guard| guard.on_implausible(false),
+            suspect,
+        ];
+        for spoil in spoils {
             let mut sim = Sim::new();
             sim.run(2_000, Some(GOOD));
             spoil(&mut sim.guard);
@@ -571,12 +615,36 @@ mod tests {
         assert_eq!(sim.guard.fault(), Some(Fault::MeterSilent));
 
         let mut sim = Sim::closed();
-        sim.guard.on_implausible();
-        sim.guard.on_implausible();
+        sim.guard.on_implausible(false);
+        sim.guard.on_implausible(false);
         assert!(sim.guard.relay_on());
-        sim.guard.on_implausible();
+        sim.guard.on_implausible(false);
         assert_eq!(sim.guard.fault(), Some(Fault::MeterImplausible));
         assert!(!sim.guard.relay_on());
+
+        let mut sim = Sim::closed();
+        sim.guard.on_implausible(true);
+        assert_eq!(sim.guard.fault(), Some(Fault::MeterImplausible));
+    }
+
+    #[test]
+    fn a_suspect_reading_is_measured_against_the_limits_but_proves_nothing() {
+        let suspect = |reading| Reading {
+            suspect: true,
+            ..reading
+        };
+        let mut sim = Sim::new();
+        assert!(sim.guard.request(0, true));
+        sim.run(CLOSE_WAIT_MS, Some(suspect(GOOD)));
+        assert!(!sim.guard.wants_on());
+
+        let mut sim = Sim::closed();
+        sim.run(20_000, Some(suspect(GOOD)));
+        assert!(sim.guard.relay_on(), "the meter link decides when it ends");
+        assert!(!sim.guard.is_clean(sim.now_ms) && !sim.guard.is_settled(sim.now_ms));
+        sim.run(1_000, Some(OVERLOAD));
+        sim.run(5_000, Some(suspect(GOOD)));
+        assert_eq!(sim.guard.fault(), Some(Fault::OverCurrent));
     }
 
     #[test]
@@ -635,6 +703,7 @@ mod tests {
         let mut sim = Sim::at(start - start % 1_000);
         sim.run(3_000, Some(GOOD));
         assert!(sim.guard.request(sim.now_ms, true));
+        sim.guard.close_now(sim.now_ms);
         for _ in 0..6 {
             sim.guard.on_reading(sim.now_ms, OVERLOAD);
             sim.run(1_000, None);

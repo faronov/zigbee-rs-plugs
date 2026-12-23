@@ -181,6 +181,7 @@ mod tests {
                 voltage_mv,
                 current_ma: 0,
                 active_power_mw: 0,
+                suspect: false,
             };
             assert_eq!(ProtectionConfig::DEFAULT.violation(reading), None);
         }
@@ -192,6 +193,7 @@ mod tests {
             voltage_mv: 230_000,
             current_ma: 15_900,
             active_power_mw: -3_700_000,
+            suspect: false,
         };
         assert_eq!(
             ProtectionConfig::DEFAULT.violation(reading),
@@ -240,6 +242,7 @@ mod tests {
             voltage_mv: 170_000,
             current_ma,
             active_power_mw,
+            suspect: false,
         };
         for (reading, fault) in [
             (reading(20_000, 3_000_000), Fault::OverCurrent),

@@ -34,6 +34,7 @@ fn main() {
         voltage_mv: reading.voltage_mv,
         current_ma: reading.current_ma,
         active_power_mw: reading.active_power_mw,
+        suspect: false,
     });
     assert_eq!(violation, None);
 

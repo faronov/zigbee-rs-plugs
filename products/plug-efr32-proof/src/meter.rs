@@ -11,6 +11,7 @@ pub const READING: Reading = Reading {
     voltage_mv: 230_000,
     current_ma: 0,
     active_power_mw: 0,
+    suspect: false,
 };
 
 /// Reports [`READING`] to the clusters once per start.

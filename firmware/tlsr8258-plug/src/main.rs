@@ -39,7 +39,7 @@ const _: () = assert!(
 
 use tlsr8258_rt as _;
 
-/// Relay off, fault LED on, no further progress.
+/// Relay off, fault LED on, then a restart that keeps the relay open.
 #[panic_handler]
 fn panic_handler(_info: &core::panic::PanicInfo) -> ! {
     local_control::enter_fault()

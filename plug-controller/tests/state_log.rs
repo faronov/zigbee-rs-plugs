@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Flash, Nor, SECTOR};
+use common::{Flash, Glitch, Nor, SECTOR};
 use zigbee_plug_controller::{PlugState, StartUp, StateLog, StoredRelay};
 use zigbee_plug_core::Fault;
 
@@ -133,6 +133,42 @@ fn a_withdrawal_survives_every_cut_of_itself_and_of_the_next_store() {
     // A fault can still follow.
     log.inhibit(Fault::OverCurrent).unwrap();
     assert_eq!(found_in(flash.content()).fault, Some(Fault::OverCurrent));
+}
+
+/// The flash fails for a while, at any call and in any way, during a store and
+/// the withdrawal after it. The caller repeats until it is told that all is
+/// well; then it is. The flash model panics if a word is programmed twice.
+#[test]
+fn a_withdrawal_reaches_the_record_that_the_next_start_reads() {
+    let glitches = [Glitch::Unreadable, Glitch::Refused]
+        .into_iter()
+        .chain((0..100).map(Glitch::Partial));
+    for glitch in glitches {
+        for last in [3, SLOTS] {
+            let start = stored(last);
+            for (skip, count) in (0..12).flat_map(|skip| [1, 2, 3, 9].map(|count| (skip, count))) {
+                for fault in [None, Some(Fault::MeterSilent)] {
+                    let (mut log, flash) = open(start.clone());
+                    flash.go_wrong(glitch, skip, count);
+                    let _ = log.store(state(last + 1));
+                    let mut withdraw = || match fault {
+                        Some(fault) => log.inhibit(fault),
+                        None => log.withdraw_relay(),
+                    };
+                    assert!((0..=count).any(|_| withdraw().is_ok()));
+                    let found = found_in(flash.content());
+                    assert_eq!(found.relay, StoredRelay::Unsettled);
+                    assert_eq!(found.fault.is_some(), fault.is_some());
+                    assert!(found.energy_uwh == last || found.energy_uwh == last + 1);
+
+                    // Records still work, and no older one comes back.
+                    flash.recover();
+                    log.store(state(77)).unwrap();
+                    assert_eq!(found_in(flash.content()), state(77));
+                }
+            }
+        }
+    }
 }
 
 #[test]

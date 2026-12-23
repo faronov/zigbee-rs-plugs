@@ -15,7 +15,7 @@ mod plausibility;
 pub use link::{
     Link, LinkEvent, Port, PortError, REQUEST_INTERVAL_MS, RESPONSE_DEADLINE_MS, Reading,
 };
-pub use plausibility::{FAST_FRAMES, FROZEN_FRAMES, Implausible, Plausibility, WINDOW_COUNTS};
+pub use plausibility::{FAST_FRAMES, FROZEN_FRAMES, Implausible, Plausibility, Verdict};
 
 pub const READ_COMMAND: u8 = 0x58;
 pub const WRITE_COMMAND: u8 = 0xA8;

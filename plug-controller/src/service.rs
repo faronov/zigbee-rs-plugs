@@ -4,8 +4,12 @@
 //!
 //! 1. gives new meter readings to [`ControlService::guard_mut`],
 //! 2. calls [`ControlService::tick`] and drives the returned [`Outputs`],
-//! 3. calls [`ControlService::secure`], which makes a trip, an overload or an
-//!    opened relay durable.
+//! 3. calls [`ControlService::secure`], which makes a trip, an overload or a
+//!    changed relay durable.
+//!
+//! The stored state always stops allowing a restart *before* the relay closes,
+//! and allows one again only after [`zigbee_plug_core::SETTLED_MS`] of healthy
+//! running.
 //!
 //! The main loop uses the same object with the interrupt masked. Relay,
 //! button, LED, protection and watchdog therefore work during any Zigbee
@@ -88,7 +92,7 @@ impl<F: NorFlash> ControlService<F> {
         cause: StartupCause,
         now_ms: u32,
     ) -> Result<Self, StorageError> {
-        let log = StateLog::open(flash)?;
+        let mut log = StateLog::open(flash)?;
         let mut state = *log.state();
         let permitted = match cause {
             StartupCause::PowerOn => true,
@@ -104,21 +108,18 @@ impl<F: NorFlash> ControlService<F> {
         if state.watchdog_resets >= MAX_WATCHDOG_RESETS {
             state.fault.get_or_insert(Fault::RepeatedResets);
         }
-        let close = permitted
-            && match state.start_up {
-                StartUp::Off => false,
-                StartUp::On => true,
-                StartUp::Toggle => state.relay == StoredRelay::Open,
-                StartUp::Previous => state.relay == StoredRelay::Closed,
-            };
 
         let mut guard = SafetyGuard::new(protection, now_ms);
         match state.fault {
             Some(fault) => guard.latch(fault),
-            None if close => guard.restore(now_ms),
+            None if permitted && state.restores() => guard.restore(now_ms),
             None => {}
         }
-        let mut service = Self {
+        if (state != *log.state() || !log.is_written()) && log.store(state).is_err() {
+            // The interrupt keeps trying to store this.
+            guard.latch(Fault::Storage);
+        }
+        Ok(Self {
             attribute_on: guard.wants_on(),
             guard,
             gesture: ButtonGesture::new(BUTTON_DEBOUNCE_MS, FACTORY_RESET_HOLD_MS),
@@ -131,11 +132,7 @@ impl<F: NorFlash> ControlService<F> {
             log,
             stored_ms: now_ms.wrapping_sub(ORDINARY_INTERVAL_MS),
             unsecured_ms: None,
-        };
-        if state != *service.log.state() || !service.log.is_written() {
-            service.log.store(state)?;
-        }
-        Ok(service)
+        })
     }
 
     pub const fn guard(&self) -> &SafetyGuard {
@@ -151,7 +148,7 @@ impl<F: NorFlash> ControlService<F> {
         self.log.state()
     }
 
-    /// One interrupt: deadlines, button, LED, watchdog, in that order.
+    /// One interrupt: deadlines, button, relay, LED, watchdog, in that order.
     pub fn tick(&mut self, now_ms: u32, button_pressed: bool) -> Outputs {
         self.guard.tick(now_ms);
         if let Some(off_at_ms) = self.off_at_ms
@@ -173,6 +170,11 @@ impl<F: NorFlash> ControlService<F> {
             }
         }
 
+        // `secure` prepared this in an earlier interrupt.
+        if self.log.state().relay == StoredRelay::Unsettled {
+            self.guard.close_now(now_ms);
+        }
+
         let relay_on = self.guard.relay_on();
         let shown = if self.guard.fault().is_some() || self.guard.meter_lost(now_ms) {
             NetworkStatus::Fault
@@ -190,23 +192,15 @@ impl<F: NorFlash> ControlService<F> {
         }
     }
 
-    /// Withdraw from flash what is no longer true, after the relay was driven.
+    /// Withdraw from flash what is no longer true, after the relay was driven,
+    /// and what will not be true once the relay closes in the next interrupt.
     ///
     /// Costs one short program operation, and only when something changed.
     pub fn secure(&mut self, now_ms: u32) {
-        let result = if let Some(fault) = self.guard.inhibit() {
-            self.log.inhibit(fault)
-        } else {
-            let holds = match self.log.state().relay {
-                StoredRelay::Open => !self.guard.relay_on(),
-                StoredRelay::Closed => self.guard.keeps_on() && self.off_at_ms.is_none(),
-                StoredRelay::Unsettled => true,
-            };
-            if holds {
-                Ok(())
-            } else {
-                self.log.withdraw_relay()
-            }
+        let result = match self.guard.inhibit() {
+            Some(fault) => self.log.inhibit(fault),
+            None if self.stored_relay_holds() => Ok(()),
+            None => self.log.withdraw_relay(),
         };
         match result {
             Ok(()) => self.unsecured_ms = None,
@@ -219,8 +213,22 @@ impl<F: NorFlash> ControlService<F> {
         }
     }
 
+    /// Whether a power cut now may find the relay state that is stored.
+    fn stored_relay_holds(&self) -> bool {
+        match self.log.state().relay {
+            StoredRelay::Unsettled => true,
+            _ if self.guard.is_ready_to_close() => false,
+            StoredRelay::Open => !self.guard.relay_on(),
+            StoredRelay::Closed => self.guard.keeps_on() && self.off_at_ms.is_none(),
+        }
+    }
+
     /// The main loop's turn to store: a new record for every change, or for
     /// the energy. `at_once` ignores the interval between ordinary changes.
+    ///
+    /// Only a change that lets a restart close the relay waits for that
+    /// interval. One that forbids it is stored now, for example the setting
+    /// "off".
     ///
     /// Returns whether a record was written.
     pub fn store(
@@ -237,13 +245,11 @@ impl<F: NorFlash> ControlService<F> {
         if resets_acknowledged || self.guard.healthy_ms(now_ms) >= HEALTHY_RUNNING_MS {
             self.watchdog_resets = 0;
         }
-        let limited = self.off_at_ms.is_some();
         let relay = if !self.guard.wants_on() {
             StoredRelay::Open
-        } else if !limited && self.guard.is_settled(now_ms) {
+        } else if self.off_at_ms.is_none() && self.guard.is_settled(now_ms) {
             StoredRelay::Closed
-        } else if !self.guard.relay_on() || (!limited && self.guard.keeps_on()) {
-            // Waits for the meter, or is about to settle.
+        } else if self.stored_relay_holds() {
             stored.relay
         } else {
             StoredRelay::Unsettled
@@ -258,6 +264,7 @@ impl<F: NorFlash> ControlService<F> {
 
         let urgent = at_once
             || (fault.is_some() && fault != stored.fault)
+            || (stored.restores() && !state.restores())
             || state.watchdog_resets != stored.watchdog_resets;
         let changed =
             relay != stored.relay || fault != stored.fault || state.start_up != stored.start_up;

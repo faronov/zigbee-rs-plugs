@@ -10,5 +10,8 @@ description = "Host-testable control service of a smart plug: button, LED, relay
 embedded-storage.workspace = true
 zigbee-plug-core.workspace = true
 
+[dev-dependencies]
+bl0942.workspace = true
+
 [lints]
 workspace = true

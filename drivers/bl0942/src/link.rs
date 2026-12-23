@@ -7,10 +7,11 @@
 
 use crate::{
     Calibration, ConfigError, FeedResult, Implausible, Measurement, Plausibility, RawFrame,
-    StreamParser, full_packet_request,
+    StreamParser, Verdict, full_packet_request,
 };
 
-/// Interval between two requests.
+/// Interval between two requests. [`Plausibility::request_interval_ms`] shortens
+/// it after a suspect frame.
 pub const REQUEST_INTERVAL_MS: u32 = 1_000;
 /// Time from a request to its complete 23-byte frame. The transfer takes
 /// 48 ms after at most 16 ms of chip delay.
@@ -34,19 +35,23 @@ pub trait Port {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortError;
 
-/// One complete, plausible frame.
+/// One complete frame that may be true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reading {
     pub frame: RawFrame,
     pub measurement: Measurement,
+    /// See [`Verdict::Suspect`].
+    pub suspect: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkEvent {
     Idle,
     Reading(Reading),
-    /// A checksum-valid frame that contradicts itself or no longer changes.
+    /// A checksum-valid frame that contradicts itself.
     Implausible(Implausible),
+    /// The same, confirmed over several frames.
+    Broken(Implausible),
     /// No valid frame before the deadline, or a port error.
     Lost,
 }
@@ -81,7 +86,7 @@ impl Link {
     pub fn poll(&mut self, now_ms: u32, port: &mut impl Port) -> LinkEvent {
         let since_request = now_ms.wrapping_sub(self.requested_at_ms);
         if !self.waiting {
-            if since_request < REQUEST_INTERVAL_MS {
+            if since_request < self.plausibility.request_interval_ms() {
                 return LinkEvent::Idle;
             }
             self.requested_at_ms = now_ms;
@@ -139,8 +144,13 @@ impl Link {
     fn judge(&mut self, now_ms: u32, frame: RawFrame) -> LinkEvent {
         let measurement = Measurement::from_raw(frame, self.calibration);
         match self.plausibility.check(now_ms, frame, measurement) {
-            Ok(()) => LinkEvent::Reading(Reading { frame, measurement }),
-            Err(reason) => LinkEvent::Implausible(reason),
+            Verdict::Contradiction(reason) => LinkEvent::Implausible(reason),
+            Verdict::Broken(reason) => LinkEvent::Broken(reason),
+            verdict => LinkEvent::Reading(Reading {
+                frame,
+                measurement,
+                suspect: verdict == Verdict::Suspect,
+            }),
         }
     }
 }

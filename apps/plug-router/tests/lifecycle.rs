@@ -26,7 +26,8 @@ use zigbee_nwk::DeviceType;
 use zigbee_nwk::frames::{NwkFrameControl, NwkFrameType, NwkHeader};
 use zigbee_nwk::security::{NwkSecurity, NwkSecurityHeader};
 use zigbee_plug_controller::{
-    ControlService, NetworkStatus, Outputs, PlugState, StartUp, StateLog, StorageError, StoredRelay,
+    ControlService, MainLoopState, NetworkStatus, Outputs, PlugState, StartUp, StateLog,
+    StorageError, StoredRelay,
 };
 use zigbee_plug_core::{
     ElectricalSample, Fault, ProtectionConfig, Reading, RetainedMark, StartupCause,
@@ -682,7 +683,7 @@ macro_rules! joined_plug {
             RecordingChildStore::with_table($world.clone(), child_table(EXTENDED_PAN_ID));
         let mut $app = start(&mut device, &mut security, &mut profile, children, &$world);
         block_on($app.initialize()).unwrap();
-        $world.run(3_000);
+        $world.run(3_010);
         block_on($app.step()).unwrap();
     };
 }
@@ -967,6 +968,31 @@ fn a_written_start_up_setting_survives_a_power_cut_and_decides() {
     receive(&mut app, write_on_off_attribute(0x4003, 0x05));
     settle(&mut app, &world);
     assert_eq!(world.stored().start_up, StartUp::Previous);
+}
+
+/// A main loop that hangs in its next network step has stored "off" already,
+/// even right after another record.
+#[test]
+fn a_start_up_off_is_stored_before_the_next_network_step() {
+    joined_plug!(app, world);
+    command(&mut app, true);
+    settle(&mut app, &world);
+    assert_eq!(world.stored().relay, StoredRelay::Closed);
+    let mut local = world.clone();
+    local.with_control(|control, now_ms| {
+        let state = MainLoopState {
+            start_up: StartUp::Previous,
+            energy_uwh: 0,
+        };
+        control.store(now_ms, state, true).unwrap();
+    });
+    receive(&mut app, write_on_off_attribute(0x4003, 0x00));
+    assert_eq!(world.stored().start_up, StartUp::Off);
+    assert!(world.relay_on(), "nothing changes now");
+    for next in [world.power_cycle(), world.watchdog_reset()] {
+        next.run(5_000);
+        assert!(!next.relay_on());
+    }
 }
 
 #[test]

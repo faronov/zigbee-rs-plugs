@@ -7,7 +7,7 @@ mod common;
 
 use common::*;
 use zigbee_plug_controller::{HEALTHY_RUNNING_MS, StartUp};
-use zigbee_plug_core::Fault;
+use zigbee_plug_core::{Fault, RetainedMark};
 
 const CLOSES: &str = "closes";
 const OPENS_FAULT: &str = "opens, fault";
@@ -92,12 +92,35 @@ fn hangs_with_setting(start_up: StartUp, on: bool) -> &'static str {
     after_start(plug.hang())
 }
 
+/// The restart closes the relay, and the power fails `closed_ms` later.
+fn closes_and_fails_after(remains: &Remains, closed_ms: u32) -> &'static str {
+    let mut plug = remains.start();
+    while !plug.relay_on() {
+        // The permit is gone before the contact closes.
+        plug.run(10);
+        assert!(plug.now_ms < 5_000);
+    }
+    plug.run(closed_ms);
+    after_start(plug.power_cut())
+}
+
+/// Right after an energy record, a hub sets "off". The main loop comes round
+/// once more and never again.
+fn set_off_and_hang(plug: &mut Plug) {
+    let state = plug.main_state;
+    plug.service.store(plug.now_ms, state, true).unwrap();
+    plug.run(1_000);
+    plug.set_start_up(StartUp::Off);
+    plug.main_pass();
+    plug.main_loop = false;
+}
+
 const CASES: &[Case] = &[
     // Running
     ("On, and three good readings in a row", || {
         let mut plug = Remains::new_plug().start();
         let _ = plug.command(true);
-        plug.run(3_000);
+        plug.run(3_010);
         while_running(&plug)
     }),
     ("On, but the meter stays silent for 10 s", || {
@@ -118,6 +141,24 @@ const CASES: &[Case] = &[
     ("Meter silent for 10 s", || running_with(Meter::Silent)),
     ("Meter contradicts itself three times in a row", || {
         running_with(Meter::Contradicts)
+    }),
+    ("Meter confirmed as broken", || {
+        let mut plug = Plug::on_for(LONG);
+        plug.main_loop = false;
+        plug.meter = Meter::Broken;
+        plug.run(1_000);
+        while_running(&plug)
+    }),
+    ("On, but the flash cannot be written", || {
+        let mut plug = Remains::new_plug().start();
+        plug.main_loop = false;
+        plug.flash.go_wrong(Glitch::Refused, 0, usize::MAX);
+        let _ = plug.command(true);
+        plug.run(20_000);
+        match while_running(&plug) {
+            OPENS_FAULT => OPEN_FAULT,
+            other => other,
+        }
     }),
     ("On after a fault, before the button was pressed", || {
         let mut plug = Plug::on_for(LONG);
@@ -155,15 +196,31 @@ const CASES: &[Case] = &[
         })
     }),
     (
-        "Power returns: failed again before or just after the relay closed",
+        "Power returns: failed again while the relay waited for the meter",
         || {
             let mut remains = Plug::on_for(LONG).power_cut();
-            for life_ms in [500, 2_900, 3_500, 6_000] {
-                let mut plug = remains.start();
+            for (life_ms, meter) in [
+                (500, Meter::Reads(GOOD)),
+                (2_900, Meter::Reads(GOOD)),
+                (300_000, Meter::Reads(SAG)),
+                (300_000, Meter::Silent),
+            ] {
+                let mut plug = Plug::start(&remains, meter);
                 plug.run(life_ms);
+                assert!(!plug.relay_on());
                 remains = plug.power_cut();
             }
             after_start(remains)
+        },
+    ),
+    (
+        "Power returns: failed again within 10 s after the relay closed",
+        || {
+            for closed_ms in [0, 10, 170, 3_000, 9_000] {
+                let start = Plug::on_for(LONG).power_cut();
+                assert_eq!(closes_and_fails_after(&start, closed_ms), OPEN);
+            }
+            closes_and_fails_after(&Plug::on_for(LONG).power_cut(), 0)
         },
     ),
     ("Power returns: was off", || {
@@ -248,6 +305,16 @@ const CASES: &[Case] = &[
     ("Power returns, setting on: was off", || {
         power_fails_with(StartUp::On, false)
     }),
+    (
+        "Power returns, setting on: failed within 10 s after the relay closed",
+        || {
+            let mut plug = Plug::on_for(LONG);
+            plug.set_start_up(StartUp::On);
+            let _ = plug.command(false);
+            plug.run(LONG);
+            closes_and_fails_after(&plug.power_cut(), 0)
+        },
+    ),
     ("Power returns, setting toggle: was off", || {
         power_fails_with(StartUp::Toggle, false)
     }),
@@ -262,7 +329,46 @@ const CASES: &[Case] = &[
             plug.run(10_000);
         })
     }),
+    (
+        "Power returns: the setting changed to off just before the main loop hung",
+        || {
+            power_fails_after(|plug| {
+                set_off_and_hang(plug);
+                plug.run(15_000);
+            })
+        },
+    ),
+    (
+        "Power returns: switched off while the flash refused, then a fatal error",
+        || {
+            power_fails_after(|plug| {
+                plug.flash.go_wrong(Glitch::Refused, 0, usize::MAX);
+                let _ = plug.command(false);
+                let state = plug.main_state;
+                // The app ends with this error.
+                assert!(plug.service.store(plug.now_ms, state, true).is_err());
+                plug.flash.go_wrong(Glitch::Refused, 0, 1_000);
+                plug.crash();
+            })
+        },
+    ),
     // Watchdog reset
+    ("Restart after a fatal error, with any setting", || {
+        for start_up in [StartUp::On, StartUp::Toggle, StartUp::Previous] {
+            for on in [false, true] {
+                let mut plug = Plug::on_for(LONG);
+                plug.set_start_up(start_up);
+                let _ = plug.command(on);
+                plug.run(LONG);
+                let remains = Remains {
+                    mark: RetainedMark::OTHER,
+                    ..plug.reset()
+                };
+                assert_eq!(after_start(remains), OPEN);
+            }
+        }
+        OPEN
+    }),
     ("Watchdog reset: was closed and nothing was wrong", || {
         hangs_with(|_| {})
     }),
@@ -322,6 +428,14 @@ const CASES: &[Case] = &[
         assert_eq!(hangs_with_setting(StartUp::Toggle, false), OPEN);
         hangs_with_setting(StartUp::Toggle, true)
     }),
+    (
+        "Watchdog reset: the setting changed to off just before the main loop hung",
+        || {
+            let mut plug = Plug::on_for(LONG);
+            set_off_and_hang(&mut plug);
+            after_start(plug.hang())
+        },
+    ),
     ("Watchdog reset, setting off", || {
         hangs_with_setting(StartUp::Off, true)
     }),
@@ -430,6 +544,7 @@ fn only_a_cut_before_the_first_bit_of_a_trip_allows_a_reclosing() {
         Meter::Reads(SAG),
         Meter::Silent,
         Meter::Contradicts,
+        Meter::Broken,
     ] {
         // Different fill levels of the sector.
         for stores in [0, 122, 123, 124, 125, 126, 127] {
@@ -467,7 +582,7 @@ fn a_second_trip_is_durable() {
     plug.meter = Meter::Reads(OVERLOAD);
     let remains = plug.power_cut();
     let mut plug = remains.start();
-    plug.run(3_000);
+    plug.run(3_100);
     assert!(plug.relay_on(), "the one reclosing");
     plug.main_loop = false;
     plug.meter = Meter::Reads(OVERLOAD);
@@ -477,6 +592,114 @@ fn a_second_trip_is_durable() {
         (relay_on, fault),
         (false, Some(Fault::InterruptedViolation))
     );
+}
+
+/// A load whose start makes the supply collapse, on a supply that comes back
+/// every time. With "on" every outage that the plug did not cause gives it one
+/// more try.
+#[test]
+fn a_load_that_collapses_the_supply_is_connected_once() {
+    for start_up in [StartUp::Previous, StartUp::On, StartUp::Toggle] {
+        let mut plug = Plug::on_for(LONG);
+        plug.set_start_up(start_up);
+        if start_up == StartUp::Toggle {
+            let _ = plug.command(false);
+        }
+        plug.run(LONG);
+        let mut remains = plug.power_cut();
+        let mut closed = 0;
+        for _ in 0..10 {
+            let mut plug = remains.start();
+            for _ in 0..6_000 {
+                plug.run(10);
+                if plug.relay_on() {
+                    closed += 1;
+                    break;
+                }
+            }
+            if !plug.relay_on() {
+                break;
+            }
+            remains = plug.power_cut();
+        }
+        assert_eq!(closed, 1, "{start_up:?}");
+    }
+}
+
+/// A hub that changes the setting without end.
+#[test]
+fn a_setting_that_flips_wears_the_flash_slowly() {
+    for (one, other) in [
+        (StartUp::Off, StartUp::On),
+        (StartUp::Previous, StartUp::Toggle),
+    ] {
+        for on in [false, true] {
+            let mut plug = Plug::on_for(LONG);
+            let _ = plug.command(on);
+            plug.run(LONG);
+            let before = plug.flash.0.borrow().erases;
+            for _ in 0..36_000 {
+                plug.set_start_up(one);
+                plug.run(50);
+                plug.set_start_up(other);
+                plug.run(50);
+            }
+            // At most two records in ten seconds, in an hour.
+            let erases = plug.flash.0.borrow().erases - before;
+            assert!(erases <= 6, "{erases}");
+        }
+    }
+}
+
+/// Whatever goes wrong with the flash for a while: no restart closes a relay
+/// that was switched off, whether the plug got over it or crashed.
+#[test]
+fn an_off_holds_after_any_passing_flash_error() {
+    for glitch in [
+        Glitch::Unreadable,
+        Glitch::Refused,
+        Glitch::Partial(0),
+        Glitch::Partial(1),
+        Glitch::Partial(40),
+    ] {
+        for skip in 0..12 {
+            for count in [1, 2, 5, 200] {
+                let mut plug = Plug::on_for(LONG);
+                plug.flash.go_wrong(glitch, skip, count);
+                let state = plug.main_state;
+                // A record is due just before, during or after the Off.
+                let mut alive = plug.service.store(plug.now_ms, state, true).is_ok();
+                let _ = plug.command(false);
+                alive &= plug.service.store(plug.now_ms, state, true).is_ok();
+                if alive {
+                    plug.main_loop = false;
+                    plug.run(3_000);
+                } else {
+                    plug.crash();
+                    assert!(!plug.relay_on());
+                }
+                let (relay_on, _) = plug.power_cut().relay_after_start();
+                assert!(!relay_on, "{glitch:?} {skip} {count}");
+            }
+        }
+    }
+}
+
+/// A start that cannot store that the last one ended badly.
+#[test]
+fn a_watchdog_reset_with_a_failing_flash_does_not_leave_the_old_permit() {
+    let mut plug = Plug::on_for(LONG);
+    plug.meter = Meter::Reads(SAG);
+    plug.run(1_000);
+    let remains = plug.reset();
+    for skip in 257..262 {
+        let flash = Flash::new(remains.flash.clone());
+        flash.go_wrong(Glitch::Refused, skip, 3);
+        let mut plug = Plug::start_on(flash, &remains, Meter::Reads(GOOD));
+        plug.run(1_000);
+        assert!(!plug.relay_on());
+        assert!(!plug.power_cut().relay_after_start().0, "{skip}");
+    }
 }
 
 #[test]

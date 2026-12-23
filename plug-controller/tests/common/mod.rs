@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use embedded_storage::nor_flash::{
@@ -21,12 +22,26 @@ impl NorFlashError for PowerCut {
     }
 }
 
+/// What a flash call does instead of its work, while the power stays on.
+#[derive(Clone, Copy, Debug)]
+pub enum Glitch {
+    /// Reads fail.
+    Unreadable,
+    /// Writes are refused, as by a supply voltage check.
+    Refused,
+    /// Writes clear so many bits and then report an error.
+    Partial(usize),
+}
+
 /// A step is one bit cleared by a write, or 256 bytes of an erase.
 #[derive(Clone)]
 pub struct Nor {
     pub bytes: Vec<u8>,
     pub steps_left: usize,
     pub erases: usize,
+    /// Calls so far, and those that go wrong.
+    pub calls: usize,
+    pub glitch: Option<(Range<usize>, Glitch)>,
 }
 
 impl Nor {
@@ -35,14 +50,23 @@ impl Nor {
             bytes: vec![0xFF; 2 * SECTOR],
             steps_left: usize::MAX,
             erases: 0,
+            calls: 0,
+            glitch: None,
         }
     }
 
     fn powered(&self) -> Self {
         Self {
             steps_left: usize::MAX,
+            glitch: None,
             ..self.clone()
         }
+    }
+
+    fn glitch(&mut self) -> Option<Glitch> {
+        self.calls += 1;
+        let (calls, glitch) = self.glitch.as_ref()?;
+        calls.contains(&(self.calls - 1)).then_some(*glitch)
     }
 
     fn step(&mut self) -> Result<(), PowerCut> {
@@ -65,6 +89,17 @@ impl Flash {
         self.0.borrow_mut().steps_left = steps;
     }
 
+    /// Let `count` calls go wrong, after `skip` more.
+    pub fn go_wrong(&self, glitch: Glitch, skip: usize, count: usize) {
+        let nor = &mut *self.0.borrow_mut();
+        let first = nor.calls + skip;
+        nor.glitch = Some((first..first.saturating_add(count), glitch));
+    }
+
+    pub fn recover(&self) {
+        self.0.borrow_mut().glitch = None;
+    }
+
     /// The content as the next start finds it.
     pub fn content(&self) -> Nor {
         self.0.borrow().powered()
@@ -79,8 +114,12 @@ impl ReadNorFlash for Flash {
     const READ_SIZE: usize = 1;
 
     fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), PowerCut> {
+        let nor = &mut *self.0.borrow_mut();
+        if matches!(nor.glitch(), Some(Glitch::Unreadable)) {
+            return Err(PowerCut);
+        }
         let start = offset as usize;
-        bytes.copy_from_slice(&self.0.borrow().bytes[start..start + bytes.len()]);
+        bytes.copy_from_slice(&nor.bytes[start..start + bytes.len()]);
         Ok(())
     }
 
@@ -111,11 +150,17 @@ impl NorFlash for Flash {
         if nor.steps_left == 0 {
             return Err(PowerCut);
         }
+        let mut bits_left = match nor.glitch() {
+            Some(Glitch::Refused) => return Err(PowerCut),
+            Some(Glitch::Partial(bits)) => bits,
+            _ => usize::MAX,
+        };
         let start = offset as usize;
         for (index, &value) in bytes.iter().enumerate() {
             assert_eq!(nor.bytes[start + index], 0xFF, "programmed twice");
             for bit in 0..8 {
                 if value & (1 << bit) == 0 {
+                    bits_left = bits_left.checked_sub(1).ok_or(PowerCut)?;
                     nor.step()?;
                     nor.bytes[start + index] &= !(1 << bit);
                 }
@@ -129,6 +174,7 @@ pub const GOOD: Reading = Reading {
     voltage_mv: 230_000,
     current_ma: 1_000,
     active_power_mw: 230_000,
+    suspect: false,
 };
 pub const OVERLOAD: Reading = Reading {
     current_ma: 20_000,
@@ -143,6 +189,7 @@ pub const SAG_AND_OVERLOAD: Reading = Reading {
     voltage_mv: 170_000,
     current_ma: 20_000,
     active_power_mw: 3_000_000,
+    suspect: false,
 };
 pub const SURGE: Reading = Reading {
     voltage_mv: 265_000,
@@ -153,6 +200,8 @@ pub const SURGE: Reading = Reading {
 pub enum Meter {
     Reads(Reading),
     Contradicts,
+    /// The link has confirmed a broken meter.
+    Broken,
     Silent,
 }
 
@@ -201,8 +250,11 @@ impl Remains {
 
 impl Plug {
     pub fn start(remains: &Remains, meter: Meter) -> Self {
+        Self::start_on(Flash::new(remains.flash.clone()), remains, meter)
+    }
+
+    pub fn start_on(flash: Flash, remains: &Remains, meter: Meter) -> Self {
         let cause = RetainedMark::startup_cause(remains.watchdog, remains.mark);
-        let flash = Flash::new(remains.flash.clone());
         let service =
             ControlService::start(ProtectionConfig::DEFAULT, flash.clone(), cause, 0).unwrap();
         let start_up = service.stored().start_up;
@@ -237,7 +289,8 @@ impl Plug {
             let guard = self.service.guard_mut();
             match self.meter {
                 Meter::Reads(reading) => guard.on_reading(self.now_ms, reading),
-                Meter::Contradicts => guard.on_implausible(),
+                Meter::Contradicts => guard.on_implausible(false),
+                Meter::Broken => guard.on_implausible(true),
                 Meter::Silent => guard.on_lost(),
             }
         }
@@ -294,6 +347,35 @@ impl Plug {
             mark: [0; 2],
             watchdog: false,
         }
+    }
+
+    /// Restarts after fatal errors, on the same flash, until the main loop can
+    /// store again.
+    pub fn crash(&mut self) {
+        for _ in 0..500 {
+            let remains = Remains {
+                flash: Nor::new(),
+                mark: RetainedMark::OTHER,
+                watchdog: true,
+            };
+            let cause = RetainedMark::startup_cause(remains.watchdog, remains.mark);
+            let flash = self.flash.clone();
+            // A flash that cannot be read halts the plug; the user cycles the
+            // power until it can.
+            if ControlService::start(ProtectionConfig::DEFAULT, flash.clone(), cause, 0).is_err() {
+                continue;
+            }
+            *self = Self::start_on(flash, &remains, Meter::Reads(GOOD));
+            self.run(200);
+            if self
+                .service
+                .store(self.now_ms, self.main_state, true)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        panic!("the flash never recovered");
     }
 
     /// The main loop hangs until the watchdog resets the chip.

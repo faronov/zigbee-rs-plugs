@@ -92,7 +92,7 @@ Their only difference is the statically selected network frontend.
 ### `PlugRouterApp`
 
 `PlugRouterApp` wraps
-[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25/apps/router/src/app.rs).
+[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/ebafbd9d49efd7787b19ff6676e675f1df325971/apps/router/src/app.rs).
 It requires:
 
 - a `ParentMacDriver`;
@@ -105,7 +105,7 @@ before parent service begins. The TLSR8258 products use this composition.
 ### `AlwaysOnEndDevicePlugApp`
 
 `AlwaysOnEndDevicePlugApp` wraps
-[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25/apps/router/src/app.rs).
+[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/ebafbd9d49efd7787b19ff6676e675f1df325971/apps/router/src/app.rs).
 It needs only `MacDriver`, and its role is statically
 `zigbee_runtime::role::EndDevice`.
 
@@ -299,8 +299,9 @@ retry:
 
 If that store fails, security reset, child clear, and steering
 do not start. If security or child persistence fails, steering is not entered.
-Both firmware roots treat the returned error as a terminal fault and force the
-relay output inactive.
+Both firmware roots treat the returned error as fatal and force the relay output
+inactive. The TLSR8258 plugs then restart with the relay open; see
+[`safety.md`](safety.md#watchdog).
 
 The erase rules follow from that ordering:
 
@@ -335,6 +336,6 @@ and electrical validation.
 ## Core revision
 
 Every manifest pins the same immutable core commit,
-[`51931cc`](https://github.com/faronov/zigbee-rs/tree/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25).
+[`ebafbd9`](https://github.com/faronov/zigbee-rs/tree/ebafbd9d49efd7787b19ff6676e675f1df325971).
 The build helper also takes the static stack tool from that checkout, so the
 gate always matches the pinned core.
