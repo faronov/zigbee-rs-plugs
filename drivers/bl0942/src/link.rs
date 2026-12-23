@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// Interval between two requests. [`Plausibility::request_interval_ms`] shortens
-/// it after a suspect frame.
+/// it after an odd fast current.
 pub const REQUEST_INTERVAL_MS: u32 = 1_000;
 /// Time from a request to its complete 23-byte frame. The transfer takes
 /// 48 ms after at most 16 ms of chip delay.

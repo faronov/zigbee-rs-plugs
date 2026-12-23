@@ -7,7 +7,7 @@ mod common;
 
 use common::*;
 use zigbee_plug_controller::{HEALTHY_RUNNING_MS, StartUp};
-use zigbee_plug_core::{Fault, RetainedMark};
+use zigbee_plug_core::{Fault, Reading, RetainedMark};
 
 const CLOSES: &str = "closes";
 const OPENS_FAULT: &str = "opens, fault";
@@ -683,6 +683,95 @@ fn an_off_holds_after_any_passing_flash_error() {
             }
         }
     }
+}
+
+/// "Closed" was stored, but could not be read back. The plug restarts because
+/// of that error, and the power fails before the restart.
+#[test]
+fn an_unverified_closed_record_does_not_outlive_the_error() {
+    for (glitch, count) in [
+        (Glitch::Unreadable, 1),
+        (Glitch::Unreadable, 2),
+        (Glitch::Unreadable, 20),
+        (Glitch::Partial(1_000), 1),
+    ] {
+        // From the first call of the append to the mark on the old record.
+        for skip in 0..5 {
+            let mut plug = Remains::new_plug().start();
+            plug.run(3_010);
+            let _ = plug.command(true);
+            // Closed and about to settle; the main loop has not stored it.
+            plug.main_loop = false;
+            plug.run(15_000);
+            plug.flash.go_wrong(glitch, skip, count);
+            let state = plug.main_state;
+            let failed = plug.service.store(plug.now_ms, state, false).is_err();
+            plug.service.secure(plug.now_ms);
+            while !plug.service.is_secured() {
+                plug.interrupt();
+            }
+            let (relay_on, _) = plug.power_cut().relay_after_start();
+            assert_eq!(relay_on, !failed, "{glitch:?} {skip} {count}");
+            assert_eq!(plug.service.guard().relay_on(), !failed);
+        }
+    }
+}
+
+/// The application has ended, and the plug waits for the flash. Nothing closes
+/// the relay any more, and no restart does, whatever was stored and set.
+#[test]
+fn a_stopping_plug_cannot_be_switched_on_again() {
+    for start_up in [
+        StartUp::Off,
+        StartUp::On,
+        StartUp::Toggle,
+        StartUp::Previous,
+    ] {
+        for on in [false, true] {
+            for refused in [0, 1, 20, 100] {
+                let mut plug = Plug::on_for(LONG);
+                plug.set_start_up(start_up);
+                let _ = plug.command(on);
+                plug.run(LONG);
+                plug.main_loop = false;
+                // The button goes down before the error and up after it.
+                plug.pressed = true;
+                plug.run(100);
+                plug.flash.go_wrong(Glitch::Refused, 0, refused);
+                plug.service.shut_down(plug.now_ms);
+                plug.service.secure(plug.now_ms);
+                plug.outputs.relay_on &= plug.service.guard().relay_on();
+                plug.pressed = false;
+                for _ in 0..500 {
+                    plug.interrupt();
+                    assert!(!plug.relay_on(), "{start_up:?} {on} {refused}");
+                    let _ = plug.command(true);
+                }
+                plug.service.finish_reset();
+                plug.press(100);
+                assert!(!plug.relay_on());
+                assert!(plug.service.is_secured());
+                let (relay_on, _) = plug.power_cut().relay_after_start();
+                assert!(!relay_on, "{start_up:?} {on} {refused}");
+            }
+        }
+    }
+}
+
+/// An hour with a suspect reading now and then is not an hour of health.
+#[test]
+fn suspect_readings_do_not_forgive_watchdog_resets() {
+    let mut plug = Plug::on_for(LONG).hang().start();
+    for _ in 0..5 {
+        plug.meter = Meter::Reads(GOOD);
+        plug.run(HEALTHY_RUNNING_MS / 2);
+        plug.meter = Meter::Reads(Reading {
+            suspect: true,
+            ..GOOD
+        });
+        plug.run(1_000);
+    }
+    assert_eq!(plug.service.stored().watchdog_resets, 1);
 }
 
 /// A start that cannot store that the last one ended badly.

@@ -188,10 +188,11 @@ impl SafetyGuard {
     /// The relay is closed, the meter answers without anything odd, and no
     /// limit of any kind is exceeded.
     pub const fn is_clean(&self, now_ms: u32) -> bool {
-        self.relay_on && !self.suspect && self.healthy_now(now_ms)
+        self.relay_on && self.healthy_now(now_ms)
     }
 
-    /// How long the meter has worked without a violation or a fault.
+    /// How long the meter has worked without a violation, a fault or a suspect
+    /// reading.
     pub const fn healthy_ms(&self, now_ms: u32) -> u32 {
         now_ms.wrapping_sub(self.trouble_ms)
     }
@@ -200,6 +201,7 @@ impl SafetyGuard {
         self.latched.is_none()
             && self.violation.is_none()
             && self.implausible_readings == 0
+            && !self.suspect
             && now_ms.wrapping_sub(self.last_reading_ms) < FRESH_MS
     }
 
@@ -642,6 +644,12 @@ mod tests {
         sim.run(20_000, Some(suspect(GOOD)));
         assert!(sim.guard.relay_on(), "the meter link decides when it ends");
         assert!(!sim.guard.is_clean(sim.now_ms) && !sim.guard.is_settled(sim.now_ms));
+        assert_eq!(sim.guard.healthy_ms(sim.now_ms), 0);
+        // Good running starts with the first sound reading, not before.
+        sim.run(SETTLED_MS, Some(GOOD));
+        assert!(!sim.guard.is_settled(sim.now_ms));
+        sim.run(1_000, Some(GOOD));
+        assert!(sim.guard.is_settled(sim.now_ms));
         sim.run(1_000, Some(OVERLOAD));
         sim.run(5_000, Some(suspect(GOOD)));
         assert_eq!(sim.guard.fault(), Some(Fault::OverCurrent));

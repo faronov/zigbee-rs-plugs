@@ -71,6 +71,8 @@ pub struct ControlService<F> {
     reset_requested: bool,
     /// From the long press until the reset is stored: the relay stays open.
     reset_hold: bool,
+    /// From an error that ends the application until the restart.
+    shutting_down: bool,
     /// End of an On with a time limit.
     off_at_ms: Option<u32>,
     log: StateLog<F>,
@@ -127,6 +129,7 @@ impl<F: NorFlash> ControlService<F> {
             network: NetworkStatus::Offline,
             reset_requested: false,
             reset_hold: false,
+            shutting_down: false,
             off_at_ms: None,
             watchdog_resets: state.watchdog_resets,
             log,
@@ -160,7 +163,6 @@ impl<F: NorFlash> ControlService<F> {
         if let Some(gesture) = self.gesture.sample(now_ms, button_pressed) {
             match button_action(gesture, self.guard.fault().is_some()) {
                 ButtonAction::ClearTrip => self.guard.acknowledge(),
-                ButtonAction::ToggleRelay if self.reset_hold => {}
                 ButtonAction::ToggleRelay => self.switch(now_ms, !self.guard.wants_on()),
                 ButtonAction::FactoryReset => {
                     self.hold_for_reset();
@@ -197,11 +199,16 @@ impl<F: NorFlash> ControlService<F> {
     ///
     /// Costs one short program operation, and only when something changed.
     pub fn secure(&mut self, now_ms: u32) {
-        let result = match self.guard.inhibit() {
-            Some(fault) => self.log.inhibit(fault),
-            None if self.stored_relay_holds() => Ok(()),
-            None => self.log.withdraw_relay(),
-        };
+        // First: an append that could not be verified may have changed what a
+        // restart would find.
+        let result = self
+            .log
+            .read_back()
+            .and_then(|()| match self.guard.inhibit() {
+                Some(fault) => self.log.inhibit(fault),
+                None if self.stored_relay_holds() => Ok(()),
+                None => self.log.withdraw_relay(),
+            });
         match result {
             Ok(()) => self.unsecured_ms = None,
             Err(StorageError) => {
@@ -213,11 +220,17 @@ impl<F: NorFlash> ControlService<F> {
         }
     }
 
+    /// Whether the last [`secure`](Self::secure) succeeded: the flash holds
+    /// nothing that would wrongly close the relay after a restart.
+    pub const fn is_secured(&self) -> bool {
+        self.unsecured_ms.is_none()
+    }
+
     /// Whether a power cut now may find the relay state that is stored.
     fn stored_relay_holds(&self) -> bool {
         match self.log.state().relay {
             StoredRelay::Unsettled => true,
-            _ if self.guard.is_ready_to_close() => false,
+            _ if self.shutting_down || self.guard.is_ready_to_close() => false,
             StoredRelay::Open => !self.guard.relay_on(),
             StoredRelay::Closed => self.guard.keeps_on() && self.off_at_ms.is_none(),
         }
@@ -230,7 +243,9 @@ impl<F: NorFlash> ControlService<F> {
     /// interval. One that forbids it is stored now, for example the setting
     /// "off".
     ///
-    /// Returns whether a record was written.
+    /// Returns whether a record was written. A failure is fatal for the caller,
+    /// so it opens the relay, and [`secure`](Self::secure) withdraws whatever
+    /// the failed append left behind.
     pub fn store(
         &mut self,
         now_ms: u32,
@@ -273,7 +288,10 @@ impl<F: NorFlash> ControlService<F> {
         {
             return Ok(false);
         }
-        self.log.store(state)?;
+        if let Err(error) = self.log.store(state) {
+            self.shut_down(now_ms);
+            return Err(error);
+        }
         self.stored_ms = now_ms;
         Ok(true)
     }
@@ -286,9 +304,7 @@ impl<F: NorFlash> ControlService<F> {
     pub fn exchange_relay(&mut self, now_ms: u32, network: Option<bool>) -> Option<bool> {
         if self.attribute_on == self.guard.wants_on() {
             let on = network?;
-            if !(on && self.reset_hold) {
-                self.switch(now_ms, on);
-            }
+            self.switch(now_ms, on);
             self.attribute_on = self.guard.wants_on();
             return (self.attribute_on != on).then_some(self.attribute_on);
         }
@@ -306,7 +322,22 @@ impl<F: NorFlash> ControlService<F> {
         };
     }
 
+    /// The plug ends with an error: open the relay for good. Nothing closes it
+    /// any more, and [`secure`](Self::secure) withdraws the stored state
+    /// whatever it says, because the setting may close the relay from any.
+    ///
+    /// The platform then waits for [`is_secured`](Self::is_secured) before it
+    /// restarts.
+    pub fn shut_down(&mut self, now_ms: u32) {
+        self.switch(now_ms, false);
+        self.shutting_down = true;
+        self.unsecured_ms.get_or_insert(now_ms);
+    }
+
     fn switch(&mut self, now_ms: u32, on: bool) {
+        if on && (self.reset_hold || self.shutting_down) {
+            return;
+        }
         self.guard.request(now_ms, on);
         if !self.guard.wants_on() {
             self.off_at_ms = None;

@@ -13,7 +13,6 @@ use plug_efr32_proof::storage::ApplicationFlash;
 use plug_router_app::{LocalControl, PlugClock};
 use router_app::Supervisor;
 use zigbee_plug_controller::ControlService;
-use zigbee_plug_core::Fault;
 
 const SERVICE_PERIOD_MS: u32 = 10;
 /// Pause between two attempts to write a flash that refuses; its length does
@@ -120,8 +119,8 @@ pub fn enter_fault() -> ! {
             control.led.set(true);
             // No watchdog and no retained mark here, so this stores itself that
             // no restart may close the relay.
-            control.service.guard_mut().latch(Fault::Storage);
-            while control.service.stored().fault.is_none() {
+            control.service.shut_down(0);
+            while !control.service.is_secured() {
                 control.service.secure(0);
                 cortex_m::asm::delay(RETRY_CYCLES);
             }

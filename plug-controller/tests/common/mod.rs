@@ -216,7 +216,7 @@ pub struct Plug {
     pub main_state: MainLoopState,
     pub mark: [u8; 2],
     pub outputs: Outputs,
-    pressed: bool,
+    pub pressed: bool,
 }
 
 /// What a plug leaves for its next life.
@@ -303,6 +303,7 @@ impl Plug {
         let _ = self.service.exchange_relay(self.now_ms, None);
         // Power is gone if this fails.
         let _ = self.service.store(self.now_ms, self.main_state, false);
+        self.service.secure(self.now_ms);
         self.service.note_main_loop(self.now_ms);
     }
 
