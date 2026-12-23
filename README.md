@@ -1,5 +1,12 @@
 # zigbee-rs-plugs
 
+> [!WARNING]
+> **Experimental: do not connect a plug running this firmware to mains power.**
+> It has never run on real hardware. The current and voltage protection has only
+> been tested in simulation, and there are open points to close first. Use it
+> only on an opened plug, disconnected from mains, on an isolated 3.3 V bench
+> supply. See [docs/safety.md](docs/safety.md).
+
 Pure-Rust, heap-free smart-plug products built on
 [`zigbee-rs@ebafbd9`](https://github.com/faronov/zigbee-rs/tree/ebafbd9d49efd7787b19ff6676e675f1df325971).
 
