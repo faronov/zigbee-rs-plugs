@@ -1,8 +1,12 @@
 //! The plug as a Green Power Proxy Basic with durable APS tables.
 
+#[path = "../../../plug-controller/tests/common/mod.rs"]
+mod common;
+
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
 
+use common::{Flash, Nor};
 use plug_router_app::{
     LocalControl, MeterService, PlugClock, PlugRouterApp, PlugRouterError, PlugStatus,
     declare_green_power_endpoint,
@@ -13,24 +17,25 @@ use router_app::{
 };
 use zigbee_mac::mock::MockMac;
 use zigbee_plug_controller::ControlService;
-use zigbee_plug_core::{ElectricalSample, PlugSettings, ProtectionConfig, StartupCause};
+use zigbee_plug_core::{ElectricalSample, ProtectionConfig, StartupCause};
 use zigbee_plug_profile::ZigbeePlug;
 use zigbee_runtime::ZigbeeDevice;
 use zigbee_runtime::aps_table_store::RamApsTableStore;
 use zigbee_runtime::child_store::RamChildTableStore;
 use zigbee_runtime::gp_store::RamGpProxyStore;
 use zigbee_runtime::node::ZigbeeNode;
-use zigbee_runtime::nv_storage::RamNvStorage;
 use zigbee_runtime::profile::{ApplicationProfile, DeviceProfile, SmartPlugReporting};
 use zigbee_runtime::role::Router;
 use zigbee_runtime::security_store::RamSecurityStateStore;
 
 static POLICY: RouterPolicy = RouterPolicy::DEFAULT;
 
-struct IdleLocal(ControlService);
+struct IdleLocal(ControlService<Flash>);
 
 impl LocalControl for IdleLocal {
-    fn with_control<R>(&mut self, f: impl FnOnce(&mut ControlService, u32) -> R) -> R {
+    type Flash = Flash;
+
+    fn with_control<R>(&mut self, f: impl FnOnce(&mut ControlService<Flash>, u32) -> R) -> R {
         f(&mut self.0, 0)
     }
 }
@@ -111,7 +116,15 @@ fn the_proxy_table_store_is_mandatory() {
             PersistentApsTables::new(RamApsTableStore::new()),
             &POLICY,
             RouterParts::new(
-                PlugStatus::new(IdleLocal(ControlService::new(ProtectionConfig::DEFAULT, 0))),
+                PlugStatus::new(IdleLocal(
+                    ControlService::start(
+                        ProtectionConfig::DEFAULT,
+                        Flash::new(Nor::new()),
+                        StartupCause::PowerOn,
+                        0,
+                    )
+                    .unwrap(),
+                )),
                 NoSupervisor,
                 NoDiagnostics,
             ),
@@ -120,15 +133,7 @@ fn the_proxy_table_store_is_mandatory() {
         if attach_store {
             router.set_green_power_store(&mut proxy_table);
         }
-        let mut app = PlugRouterApp::new(
-            router,
-            PlugSettings::default(),
-            IdleMeter,
-            RamNvStorage::new(),
-            StoppedClock,
-            StartupCause::PowerOn,
-        )
-        .unwrap();
+        let mut app = PlugRouterApp::new(router, IdleMeter, StoppedClock);
         let expected = if attach_store {
             Ok(())
         } else {

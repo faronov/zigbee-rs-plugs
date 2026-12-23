@@ -92,7 +92,7 @@ Their only difference is the statically selected network frontend.
 ### `PlugRouterApp`
 
 `PlugRouterApp` wraps
-[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/d53beb52b19ced351c056550085fbddbde1485ea/apps/router/src/app.rs).
+[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25/apps/router/src/app.rs).
 It requires:
 
 - a `ParentMacDriver`;
@@ -105,7 +105,7 @@ before parent service begins. The TLSR8258 products use this composition.
 ### `AlwaysOnEndDevicePlugApp`
 
 `AlwaysOnEndDevicePlugApp` wraps
-[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/d53beb52b19ced351c056550085fbddbde1485ea/apps/router/src/app.rs).
+[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25/apps/router/src/app.rs).
 It needs only `MacDriver`, and its role is statically
 `zigbee_runtime::role::EndDevice`.
 
@@ -124,12 +124,12 @@ The private core is the single implementation of:
 - the restart policy: previous relay state, or a fault that keeps it off;
 - the exchange between the ZCL OnOff attribute and the relay, both ways. A
   local change wins, and an On the guard refuses becomes Off;
-- storing a changed relay or safety state before the next network step, and
-  energy every 60 seconds;
+- `ControlService::store` before and after every network step: a changed relay
+  state, fault or setting, and the energy every 60 seconds;
 - the mandatory 100 ms On/Off tick;
 - cluster values from the newest meter sample;
 - network-status-to-LED mapping;
-- relay off, then the checkpoint, before a local or network-requested factory
+- relay off and that stored, before a local or network-requested factory
   reset clears security state and the child journal.
 
 It does **not** decide about protection. That is `SafetyGuard`, reached only
@@ -146,6 +146,8 @@ control interrupt masked. The interrupt itself runs every 10 ms:
 meter link -> SafetyGuard readings
           -> ControlService::tick: deadlines, button, LED
           -> drive relay and LED
+          -> retained mark
+          -> ControlService::secure: withdraw from flash what is not true
           -> feed the watchdog, if the main loop is alive
 ```
 
@@ -154,8 +156,16 @@ they cover what happens while the main loop is blocked. Platform code owns pins,
 timer and UART, and no policy.
 
 On TLSR8258 the interrupt must stay short: while it runs, an acknowledgement
-waits. A tick does no division, and a complete meter frame costs a few
-multiplications once a second.
+waits. It does not divide, and a complete meter frame costs a few multiplications
+once a second. It programs flash only when a trip, an overload or a changed
+relay must become durable. That takes a few milliseconds and can cost
+an acknowledgement; the sender then repeats its frame. Erasing a sector is left to the main
+loop.
+
+`ControlService` owns the plug state's flash partition, so the interrupt and
+the main loop cannot write it at the same time. Other partitions belong to the
+main loop. The HAL runs every flash command with interrupts masked; if the
+voltage guard is busy, the interrupt tries again 10 ms later.
 
 ## Platform compositions
 
@@ -166,7 +176,7 @@ share one composition (`src/app.rs`) and the BL0942 on PB1/PB7.
 
 It builds `ParentRouterApp + PersistentChildren + PlugRouterApp`. Timer0
 provides the application clock, Timer1 the control interrupt, which starts
-before storage is opened. Every object that lives until reset (device, stores,
+before the network stores are opened. Every object that lives until reset (device, stores,
 application, root future) sits in static RAM the linker accounts for, not on
 the stack.
 
@@ -202,7 +212,7 @@ Both 512 KiB and 1 MiB layouts use the same protected low-flash boundaries:
 | `0x6C000..0x6E000` | Product persistence | Reserved for APS bindings, groups and application link keys |
 | `0x6E000..0x70000` | Product persistence | Reserved for the Green Power Proxy Table |
 | `0x70000..0x72000` | Product persistence | Two-sector durable child-table journal |
-| `0x72000..0x74000` | Product persistence | Two-sector application NV (`AppEndpoint1` plug state) |
+| `0x72000..0x74000` | Product persistence | Two-sector plug state (`StateLog`) |
 | `0x74000..0x76000` | Product persistence | Zigbee credentials and crash-safe frame-counter bounds |
 
 Geometry-specific protected regions are:
@@ -233,15 +243,14 @@ guard.
 |---|---|
 | `0x00000000..0x00004000` | Reserved bootloader area |
 | `0x00004000..0x00078000` | Application image, 464 KiB |
-| `0x00078000..0x0007C000` | Application journal, two 8 KiB sectors |
+| `0x00078000..0x0007C000` | Plug state (`StateLog`), two 8 KiB sectors |
 | `0x0007C000..0x00080000` | Security journal, two 8 KiB sectors |
 | `0x20000000..0x20010000` | 64 KiB SRAM |
 
 There is no child partition because this product is statically an End Device.
 The board's one flash-controller token is split into two type-distinguished,
-bounds-checked views. The application journal uses 64-byte commit-last
-records; host tests cover interrupted append, interrupted rollover, CRC
-fallback, and tombstones. Generation wrap fails closed with `NvError::Full`.
+bounds-checked views. The plug state uses the same `StateLog` as the TLSR8258
+products.
 The security journal is the shared EFR32 two-sector journal from the core
 branch.
 
@@ -280,8 +289,7 @@ retry:
 
 1. set the ZCL/local desired state to Off and synchronously acknowledge the
    physical relay is Off;
-2. durably checkpoint relay Off and current accumulated energy in application
-   NV;
+2. store relay Off, the default start-up setting and the energy;
 3. reset the security state to a credential-free record while preserving the
    global and Trust Center outgoing-counter upper bounds;
 4. on `PlugRouterApp`, durably replace the child table with an empty snapshot;
@@ -289,7 +297,7 @@ retry:
 5. schedule immediate recommissioning;
 6. enter fresh steering only on a subsequent application step.
 
-If the application checkpoint fails, security reset, child clear, and steering
+If that store fails, security reset, child clear, and steering
 do not start. If security or child persistence fails, steering is not entered.
 Both firmware roots treat the returned error as a terminal fault and force the
 relay output inactive.
@@ -327,6 +335,6 @@ and electrical validation.
 ## Core revision
 
 Every manifest pins the same immutable core commit,
-[`d53beb5`](https://github.com/faronov/zigbee-rs/tree/d53beb52b19ced351c056550085fbddbde1485ea).
+[`51931cc`](https://github.com/faronov/zigbee-rs/tree/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25).
 The build helper also takes the static stack tool from that checkout, so the
 gate always matches the pinned core.

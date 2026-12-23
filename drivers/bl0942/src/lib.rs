@@ -15,7 +15,7 @@ mod plausibility;
 pub use link::{
     Link, LinkEvent, Port, PortError, REQUEST_INTERVAL_MS, RESPONSE_DEADLINE_MS, Reading,
 };
-pub use plausibility::{FROZEN_FRAMES, Implausible, Plausibility};
+pub use plausibility::{FAST_FRAMES, FROZEN_FRAMES, Implausible, Plausibility, WINDOW_COUNTS};
 
 pub const READ_COMMAND: u8 = 0x58;
 pub const WRITE_COMMAND: u8 = 0xA8;
@@ -134,6 +134,9 @@ impl Calibration {
 pub struct Measurement {
     pub voltage_mv: u32,
     pub current_ma: u32,
+    /// The fast current register on the scale of `current_ma`. It reads 0.363
+    /// times the current.
+    pub fast_current_ma: u32,
     pub active_power_mw: i32,
 }
 
@@ -145,6 +148,7 @@ impl Measurement {
         Self {
             voltage_mv: calibration.voltage_scale.apply(frame.voltage_rms),
             current_ma: calibration.current_scale.apply(frame.current_rms),
+            fast_current_ma: calibration.current_scale.apply(frame.current_fast_rms),
             active_power_mw: if frame.active_power < 0 {
                 -power
             } else {
@@ -261,17 +265,10 @@ impl StreamParser {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CounterEvent {
-    First,
-    Advanced(u32),
-    Wrapped(u32),
-    Reset,
-}
-
+/// Lifetime energy from accepted counter steps ([`Link::energy_counts`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnergyTracker {
-    previous: Option<u32>,
+    seen_counts: u32,
     energy_counts_per_kwh: u32,
     remainder: u64,
     total_uwh: u64,
@@ -283,52 +280,31 @@ impl EnergyTracker {
             return Err(ConfigError::InvalidReference);
         }
         Ok(Self {
-            previous: None,
+            seen_counts: 0,
             energy_counts_per_kwh,
             remainder: 0,
             total_uwh: 0,
         })
     }
 
-    pub fn observe(&mut self, counter: u32) -> CounterEvent {
-        let counter = counter & (COUNTER_MODULUS - 1);
-        let Some(previous) = self.previous.replace(counter) else {
-            return CounterEvent::First;
-        };
-
-        if counter >= previous {
-            let delta = counter - previous;
-            self.add_counts(delta);
-            return CounterEvent::Advanced(delta);
-        }
-
-        if previous >= 0xF0_0000 && counter <= 0x0F_FFFF {
-            let delta = COUNTER_MODULUS - previous + counter;
-            self.add_counts(delta);
-            CounterEvent::Wrapped(delta)
-        } else {
-            CounterEvent::Reset
-        }
+    /// `counts` is a running total that may wrap.
+    pub fn observe(&mut self, counts: u32) {
+        let steps = counts.wrapping_sub(core::mem::replace(&mut self.seen_counts, counts));
+        // 32 bits of counts times 1e9 stay below 2^62.
+        let numerator = self.remainder + u64::from(steps) * 1_000_000_000;
+        let divisor = u64::from(self.energy_counts_per_kwh);
+        self.remainder = numerator % divisor;
+        self.total_uwh = self.total_uwh.saturating_add(numerator / divisor);
     }
 
     pub const fn total_uwh(&self) -> u64 {
         self.total_uwh
     }
 
-    /// Restore the durable lifetime total and re-baseline the hardware
-    /// counter on the next sample.
-    pub fn restore_total_uwh(&mut self, total_uwh: u64) {
-        self.previous = None;
+    /// Continue from the stored lifetime total.
+    pub const fn restore_total_uwh(&mut self, total_uwh: u64) {
         self.remainder = 0;
         self.total_uwh = total_uwh;
-    }
-
-    fn add_counts(&mut self, counts: u32) {
-        // 24 bits of counts times 1e9 stay below 2^54.
-        let numerator = self.remainder + u64::from(counts) * 1_000_000_000;
-        let divisor = u64::from(self.energy_counts_per_kwh);
-        self.remainder = numerator % divisor;
-        self.total_uwh = self.total_uwh.saturating_add(numerator / divisor);
     }
 }
 
@@ -509,30 +485,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn energy_tracker_distinguishes_wrap_from_reset() {
-        let mut tracker = EnergyTracker::new(5_347).unwrap();
-        assert_eq!(tracker.observe(0xFF_FFF0), CounterEvent::First);
-        assert_eq!(tracker.observe(0x00_0010), CounterEvent::Wrapped(32));
-        assert_eq!(
-            tracker.observe(0x10_0000),
-            CounterEvent::Advanced(0x0F_FFF0)
-        );
-        let total_before_reset = tracker.total_uwh();
-        assert_eq!(tracker.observe(100), CounterEvent::Reset);
-        assert_eq!(tracker.total_uwh(), total_before_reset);
-    }
-
-    #[test]
     fn energy_tracker_accumulates_and_restores_lifetime_energy() {
         let mut tracker = EnergyTracker::new(5_347).unwrap();
-        assert_eq!(tracker.observe(0), CounterEvent::First);
-        assert_eq!(tracker.observe(5_347), CounterEvent::Advanced(5_347));
+        tracker.observe(5_347);
         assert_eq!(tracker.total_uwh(), 1_000_000_000);
-
+        tracker.observe(5_347);
+        assert_eq!(tracker.total_uwh(), 1_000_000_000);
         tracker.restore_total_uwh(42_000_000);
-        assert_eq!(tracker.observe(123), CounterEvent::First);
-        assert_eq!(tracker.total_uwh(), 42_000_000);
-        assert_eq!(tracker.observe(5_470), CounterEvent::Advanced(5_347));
+        tracker.observe(2 * 5_347);
         assert_eq!(tracker.total_uwh(), 1_042_000_000);
+
+        // Fractions add up, and the running total may wrap.
+        let mut tracker = EnergyTracker::new(3).unwrap();
+        for counts in 1..=3 {
+            tracker.observe(counts);
+        }
+        assert_eq!(tracker.total_uwh(), 1_000_000_000);
+        tracker.seen_counts = u32::MAX;
+        tracker.observe(2);
+        assert_eq!(tracker.total_uwh(), 2_000_000_000);
     }
 }

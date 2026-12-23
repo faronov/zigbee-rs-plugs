@@ -21,7 +21,7 @@ Both scripts export:
   `0x6E000..0x70000`;
 - `_child_nv_start_` / `_child_nv_end_` — child-table journal,
   `0x70000..0x72000`;
-- `_app_nv_start_` / `_app_nv_end_` — application-state log,
+- `_app_nv_start_` / `_app_nv_end_` — plug state,
   `0x72000..0x74000`;
 - `_security_nv_start_` / `_security_nv_end_` — Zigbee security/counter
   journal, `0x74000..0x76000`;

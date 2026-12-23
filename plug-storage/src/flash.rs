@@ -12,12 +12,7 @@ use embedded_storage::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
 use tlsr8258_hal::flash::{FlashError, FlashRegion};
 use zigbee_plug_hardware::FlashLayout;
 use zigbee_runtime::child_store::{CHILD_JOURNAL_SECTOR_SIZE, ChildTableJournal};
-use zigbee_runtime::log_nv::LogStructuredNv;
 use zigbee_runtime::security_journal::{SECURITY_JOURNAL_SECTOR_SIZE, SecurityStateJournal};
-
-// Re-exported so downstream product crates can wire persistence without
-// taking a direct `zigbee-runtime` dependency of their own.
-pub use zigbee_runtime::nv_storage::NvError;
 
 use crate::{AppNvPartition, ChildTablePartition, SecurityPartition, stack_guard};
 
@@ -114,8 +109,8 @@ impl<P> NorFlash for PartitionFlash<P> {
 
 /// Durable Zigbee child-table journal.
 pub type ChildStore = ChildTableJournal<PartitionFlash<ChildTablePartition>>;
-/// Product-owned application-NV log store.
-pub type ApplicationNv = LogStructuredNv<PartitionFlash<AppNvPartition>>;
+/// The plug state, written by the control interrupt and the main loop.
+pub type PlugStateFlash = PartitionFlash<AppNvPartition>;
 /// Zigbee security-counter journal store.
 pub type SecurityStore = SecurityStateJournal<PartitionFlash<SecurityPartition>>;
 
@@ -124,12 +119,9 @@ pub fn child_table_store(token: ChildTablePartition, layout: FlashLayout) -> Chi
     ChildTableJournal::new(PartitionFlash::new(token, layout), SECTOR_A, SECTOR_B)
 }
 
-/// Build the application-NV log over `layout`'s partition.
-pub fn application_nv(
-    token: AppNvPartition,
-    layout: FlashLayout,
-) -> Result<ApplicationNv, NvError> {
-    LogStructuredNv::new(PartitionFlash::new(token, layout), SECTOR_A, SECTOR_B)
+/// The plug state's partition in `layout`.
+pub fn plug_state(token: AppNvPartition, layout: FlashLayout) -> PlugStateFlash {
+    PartitionFlash::new(token, layout)
 }
 
 /// Build the Zigbee security-counter journal over `layout`'s partition.

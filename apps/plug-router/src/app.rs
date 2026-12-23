@@ -8,12 +8,11 @@ use router_app::{ApsTableLifecycle, NoApsTables, NoObserver, ParentRouterApp};
 use zigbee_mac::MacDriver;
 #[cfg(feature = "router")]
 use zigbee_mac::ParentMacDriver;
-use zigbee_plug_controller::NetworkStatus;
-use zigbee_plug_core::{ElectricalSample, Fault, PlugSettings, StartupCause};
+use zigbee_plug_controller::{MainLoopState, NetworkStatus, StartUp, StorageError};
+use zigbee_plug_core::{ElectricalSample, Fault};
 use zigbee_plug_profile::ZigbeePlug;
 #[cfg(feature = "router")]
 use zigbee_runtime::child_store::ChildTableStore;
-use zigbee_runtime::nv_storage::{NvError, NvStorage};
 use zigbee_runtime::profile::DeviceProfile;
 #[cfg(feature = "router")]
 use zigbee_runtime::role::Router;
@@ -21,7 +20,6 @@ use zigbee_runtime::security_store::SecurityStateStore;
 
 use crate::capabilities::{LocalControl, PlugClock};
 use crate::meter::MeterService;
-use crate::persistence::{AppStateCheckpoint, CheckpointOutcome, PlugState};
 use crate::status::PlugStatus;
 
 const ON_OFF_TICK_MS: u32 = 100;
@@ -33,17 +31,17 @@ type PlugParent<'a, M, S, C, L, Sv, D, A> =
 type PlugEndDevice<'a, M, S, L, Sv, D> =
     AlwaysOnEndDeviceApp<'a, M, S, PlugProfile, PlugStatus<L>, Sv, D>;
 #[cfg(feature = "router")]
-type ParentPlugCore<'a, M, S, C, L, Sv, D, Me, N, Cl, A> =
-    PlugCore<PlugParent<'a, M, S, C, L, Sv, D, A>, Me, N, Cl>;
-type EndDevicePlugCore<'a, M, S, L, Sv, D, Me, N, Cl> =
-    PlugCore<PlugEndDevice<'a, M, S, L, Sv, D>, Me, N, Cl>;
+type ParentPlugCore<'a, M, S, C, L, Sv, D, Me, Cl, A> =
+    PlugCore<PlugParent<'a, M, S, C, L, Sv, D, A>, Me, Cl>;
+type EndDevicePlugCore<'a, M, S, L, Sv, D, Me, Cl> =
+    PlugCore<PlugEndDevice<'a, M, S, L, Sv, D>, Me, Cl>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlugRouterError {
     AlreadyInitialized,
     NotInitialized,
     Router(RouterAppError),
-    AppState(NvError),
+    Storage(StorageError),
 }
 
 impl From<RouterAppError> for PlugRouterError {
@@ -52,9 +50,9 @@ impl From<RouterAppError> for PlugRouterError {
     }
 }
 
-impl From<NvError> for PlugRouterError {
-    fn from(error: NvError) -> Self {
-        Self::AppState(error)
+impl From<StorageError> for PlugRouterError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
     }
 }
 
@@ -63,7 +61,6 @@ pub struct PlugStepOutcome {
     pub network: StepEvents,
     pub sample: Option<ElectricalSample>,
     pub fault: Option<Fault>,
-    pub checkpoint: CheckpointOutcome,
     pub factory_reset: bool,
 }
 
@@ -176,17 +173,14 @@ where
 
 /// The single implementation of plug behavior shared by parent-router and
 /// always-on End Device frontends.
-struct PlugCore<R, Me, N, Cl>
+struct PlugCore<R, Me, Cl>
 where
     R: PlugNetworkFrontend,
     Me: MeterService,
-    N: NvStorage,
     Cl: PlugClock,
 {
     router: R,
     meter: Me,
-    app_state: N,
-    checkpoint: AppStateCheckpoint,
     clock: Cl,
     hundred_ms_anchor: u32,
     /// OnOff as last exchanged with the control service.
@@ -194,50 +188,30 @@ where
     initialized: bool,
 }
 
-impl<R, Me, N, Cl> PlugCore<R, Me, N, Cl>
+impl<R, Me, Cl> PlugCore<R, Me, Cl>
 where
     R: PlugNetworkFrontend,
     Me: MeterService,
-    N: NvStorage,
     Cl: PlugClock,
 {
-    /// The control interrupt must already run: it has to see meter readings
-    /// before it may close the relay again.
-    fn new(
-        mut router: R,
-        settings: PlugSettings,
-        mut meter: Me,
-        mut app_state: N,
-        mut clock: Cl,
-        cause: StartupCause,
-    ) -> Result<Self, PlugRouterError> {
-        let now_ms = clock.now_ms();
-        let (checkpoint, restored) = AppStateCheckpoint::restore(&mut app_state, cause, now_ms)?;
-        meter.restore_energy_uwh(restored.energy_uwh);
-
+    /// The control interrupt runs already and has decided how to start. This
+    /// brings the clusters and the energy total in line with it.
+    fn new(mut router: R, mut meter: Me, mut clock: Cl) -> Self {
+        let (attribute_on, stored) = router
+            .local_mut()
+            .with_control(|control, _| (control.guard().wants_on(), *control.stored()));
+        meter.restore_energy_uwh(stored.energy_uwh);
         let plug = router.plug_mut();
-        plug.apply_startup_on_off(settings.startup_relay(restored.relay_on));
-        if restored.fault.is_some() && plug.is_on() {
-            plug.local_set_on(false);
-        }
-        let attribute_on = plug.is_on();
-        router.local_mut().with_control(|control, control_ms| {
-            control.restore(control_ms, attribute_on, restored.fault);
-        });
-
-        let mut core = Self {
+        plug.set_start_up(stored.start_up as u8);
+        plug.local_set_on(attribute_on);
+        Self {
+            hundred_ms_anchor: clock.now_ms(),
             router,
             meter,
-            app_state,
-            checkpoint,
             clock,
-            hundred_ms_anchor: now_ms,
             attribute_on,
             initialized: false,
-        };
-        // Before anything that can hang: count this start.
-        core.write_checkpoint()?;
-        Ok(core)
+        }
     }
 
     fn meter(&self) -> &Me {
@@ -246,14 +220,6 @@ where
 
     fn meter_mut(&mut self) -> &mut Me {
         &mut self.meter
-    }
-
-    fn app_state(&self) -> &N {
-        &self.app_state
-    }
-
-    fn app_state_mut(&mut self) -> &mut N {
-        &mut self.app_state
     }
 
     fn clock_mut(&mut self) -> &mut Cl {
@@ -268,33 +234,34 @@ where
 
     /// Bring the OnOff attribute and the relay in step, both ways.
     fn exchange_relay(&mut self) {
-        let on = self.router.plug_mut().is_on();
+        let plug = self.router.plug_mut();
+        let on = plug.is_on();
+        let on_time_ms = plug.on_time_ms();
         let network = (on != self.attribute_on).then_some(on);
-        let correction = self
-            .router
-            .local_mut()
-            .with_control(|control, now_ms| control.exchange_relay(now_ms, network));
+        let correction = self.router.local_mut().with_control(|control, now_ms| {
+            let correction = control.exchange_relay(now_ms, network);
+            // The interrupt ends the time limit even if this loop does not
+            // come back in time.
+            control.limit_on_time(now_ms, on_time_ms);
+            correction
+        });
         self.attribute_on = correction.unwrap_or(on);
         if self.attribute_on != on {
             self.router.plug_mut().local_set_on(self.attribute_on);
         }
     }
 
-    fn write_checkpoint(&mut self) -> Result<CheckpointOutcome, PlugRouterError> {
-        let energy_uwh = self.meter.total_energy_uwh();
-        let state = self.router.local_mut().with_control(|control, _| {
-            let guard = control.guard();
-            PlugState {
-                relay_on: guard.wants_on(),
-                fault: guard.fault(),
-                at_risk: guard.at_risk(),
-                energy_uwh,
-            }
-        });
-        let now_ms = self.clock.now_ms();
-        Ok(self
-            .checkpoint
-            .maybe_write(&mut self.app_state, now_ms, state)?)
+    /// Store what changed. `at_once` before a step that must not run on an
+    /// older record.
+    fn store(&mut self, at_once: bool) -> Result<(), PlugRouterError> {
+        let state = MainLoopState {
+            start_up: StartUp::from_attribute(self.router.plug_mut().start_up()),
+            energy_uwh: self.meter.total_energy_uwh(),
+        };
+        self.router
+            .local_mut()
+            .with_control(|control, now_ms| control.store(now_ms, state, at_once))?;
+        Ok(())
     }
 
     /// A node that waits for a long press after a Leave is dark instead of
@@ -315,21 +282,22 @@ where
         requested || self.router.factory_reset_pending()
     }
 
-    /// Relay off, store that, then reset the network state. A latched fault
-    /// stays: only a short press clears it.
-    async fn factory_reset(&mut self) -> Result<CheckpointOutcome, PlugRouterError> {
+    /// Relay off and default settings, store that, then reset the network
+    /// state. A latched fault stays: only a short press clears it.
+    async fn factory_reset(&mut self) -> Result<(), PlugRouterError> {
         self.router.local_mut().with_control(|control, _| {
             control.hold_for_reset();
             control.set_network_status(NetworkStatus::Searching);
         });
         self.exchange_relay();
-        let checkpoint = self.write_checkpoint()?;
+        self.router.plug_mut().set_start_up(StartUp::Previous as u8);
+        self.store(true)?;
         self.router.urgent_factory_reset_frontend().await?;
         self.router
             .local_mut()
             .with_control(|control, _| control.finish_reset());
         self.publish_waiting_node();
-        Ok(checkpoint)
+        Ok(())
     }
 
     async fn initialize(&mut self) -> Result<(), PlugRouterError> {
@@ -339,7 +307,7 @@ where
         self.initialized = true;
         self.router.initialize_frontend().await?;
         self.exchange_relay();
-        self.write_checkpoint()?;
+        self.store(false)?;
         if self.factory_reset_due() {
             self.factory_reset().await?;
         }
@@ -352,17 +320,15 @@ where
             return Err(PlugRouterError::NotInitialized);
         }
 
-        // Store a trip or an exceeded limit before the network step below,
-        // which can block for a long time.
+        // Before the network step below, which can block for a long time.
         self.exchange_relay();
-        let mut checkpoint = self.write_checkpoint()?;
+        self.store(false)?;
         if self.factory_reset_due() {
-            let checkpoint = self.factory_reset().await?;
+            self.factory_reset().await?;
             return Ok(PlugStepOutcome {
                 network: StepEvents::default(),
                 sample: None,
                 fault: self.fault(),
-                checkpoint,
                 factory_reset: true,
             });
         }
@@ -396,19 +362,17 @@ where
             self.router.plug_mut().tick_on_off_by(elapsed_deciseconds);
         }
         self.exchange_relay();
-        if self.write_checkpoint()? == CheckpointOutcome::Written {
-            checkpoint = CheckpointOutcome::Written;
-        }
-
+        // A reset below stores its own record first.
         let factory_reset = self.factory_reset_due();
         if factory_reset {
-            checkpoint = self.factory_reset().await?;
+            self.factory_reset().await?;
+        } else {
+            self.store(false)?;
         }
         Ok(PlugStepOutcome {
             network,
             sample,
             fault: self.fault(),
-            checkpoint,
             factory_reset,
         })
     }
@@ -416,10 +380,10 @@ where
 
 /// Child-capable smart-plug frontend for MACs with audited parent support.
 ///
-/// All six TLSR8258 products use it. `A` selects durable APS tables
+/// The TLSR8258 products use it. `A` selects durable APS tables
 /// (`router_app::PersistentApsTables`).
 #[cfg(feature = "router")]
-pub struct PlugRouterApp<'a, M, S, C, L, Sv, D, Me, N, Cl, A = NoApsTables>
+pub struct PlugRouterApp<'a, M, S, C, L, Sv, D, Me, Cl, A = NoApsTables>
 where
     M: ParentMacDriver,
     S: SecurityStateStore,
@@ -428,15 +392,14 @@ where
     Sv: Supervisor,
     D: Diagnostics,
     Me: MeterService,
-    N: NvStorage,
     Cl: PlugClock,
     A: ApsTableLifecycle<M, S, PlugProfile, Router>,
 {
-    core: ParentPlugCore<'a, M, S, C, L, Sv, D, Me, N, Cl, A>,
+    core: ParentPlugCore<'a, M, S, C, L, Sv, D, Me, Cl, A>,
 }
 
 #[cfg(feature = "router")]
-impl<'a, M, S, C, L, Sv, D, Me, N, Cl, A> PlugRouterApp<'a, M, S, C, L, Sv, D, Me, N, Cl, A>
+impl<'a, M, S, C, L, Sv, D, Me, Cl, A> PlugRouterApp<'a, M, S, C, L, Sv, D, Me, Cl, A>
 where
     M: ParentMacDriver,
     S: SecurityStateStore,
@@ -445,23 +408,15 @@ where
     Sv: Supervisor,
     D: Diagnostics,
     Me: MeterService,
-    N: NvStorage,
     Cl: PlugClock,
     A: ApsTableLifecycle<M, S, PlugProfile, Router>,
 {
     /// See [`PlugStepOutcome`] for what a step reports. The control interrupt
-    /// must run before this: the relay closes again only on its readings.
-    pub fn new(
-        router: PlugParent<'a, M, S, C, L, Sv, D, A>,
-        settings: PlugSettings,
-        meter: Me,
-        app_state: N,
-        clock: Cl,
-        cause: StartupCause,
-    ) -> Result<Self, PlugRouterError> {
-        Ok(Self {
-            core: PlugCore::new(router, settings, meter, app_state, clock, cause)?,
-        })
+    /// must run before this.
+    pub fn new(router: PlugParent<'a, M, S, C, L, Sv, D, A>, meter: Me, clock: Cl) -> Self {
+        Self {
+            core: PlugCore::new(router, meter, clock),
+        }
     }
 
     pub const fn router(&self) -> &PlugParent<'a, M, S, C, L, Sv, D, A> {
@@ -478,14 +433,6 @@ where
 
     pub fn meter_mut(&mut self) -> &mut Me {
         self.core.meter_mut()
-    }
-
-    pub fn app_state(&self) -> &N {
-        self.core.app_state()
-    }
-
-    pub fn app_state_mut(&mut self) -> &mut N {
-        self.core.app_state_mut()
     }
 
     pub fn clock_mut(&mut self) -> &mut Cl {
@@ -511,7 +458,7 @@ where
 /// It owns the exact same private plug behavior core as the parent-router
 /// frontend,
 /// but does not advertise routing or child capability.
-pub struct AlwaysOnEndDevicePlugApp<'a, M, S, L, Sv, D, Me, N, Cl>
+pub struct AlwaysOnEndDevicePlugApp<'a, M, S, L, Sv, D, Me, Cl>
 where
     M: MacDriver,
     S: SecurityStateStore,
@@ -519,13 +466,12 @@ where
     Sv: Supervisor,
     D: Diagnostics,
     Me: MeterService,
-    N: NvStorage,
     Cl: PlugClock,
 {
-    core: EndDevicePlugCore<'a, M, S, L, Sv, D, Me, N, Cl>,
+    core: EndDevicePlugCore<'a, M, S, L, Sv, D, Me, Cl>,
 }
 
-impl<'a, M, S, L, Sv, D, Me, N, Cl> AlwaysOnEndDevicePlugApp<'a, M, S, L, Sv, D, Me, N, Cl>
+impl<'a, M, S, L, Sv, D, Me, Cl> AlwaysOnEndDevicePlugApp<'a, M, S, L, Sv, D, Me, Cl>
 where
     M: MacDriver,
     S: SecurityStateStore,
@@ -533,22 +479,14 @@ where
     Sv: Supervisor,
     D: Diagnostics,
     Me: MeterService,
-    N: NvStorage,
     Cl: PlugClock,
 {
     /// See [`PlugStepOutcome`] for what a step reports. The control interrupt
-    /// must run before this: the relay closes again only on its readings.
-    pub fn new(
-        end_device: PlugEndDevice<'a, M, S, L, Sv, D>,
-        settings: PlugSettings,
-        meter: Me,
-        app_state: N,
-        clock: Cl,
-        cause: StartupCause,
-    ) -> Result<Self, PlugRouterError> {
-        Ok(Self {
-            core: PlugCore::new(end_device, settings, meter, app_state, clock, cause)?,
-        })
+    /// must run before this.
+    pub fn new(end_device: PlugEndDevice<'a, M, S, L, Sv, D>, meter: Me, clock: Cl) -> Self {
+        Self {
+            core: PlugCore::new(end_device, meter, clock),
+        }
     }
 
     pub const fn end_device(&self) -> &PlugEndDevice<'a, M, S, L, Sv, D> {
@@ -565,14 +503,6 @@ where
 
     pub fn meter_mut(&mut self) -> &mut Me {
         self.core.meter_mut()
-    }
-
-    pub fn app_state(&self) -> &N {
-        self.core.app_state()
-    }
-
-    pub fn app_state_mut(&mut self) -> &mut N {
-        self.core.app_state_mut()
     }
 
     pub fn clock_mut(&mut self) -> &mut Cl {

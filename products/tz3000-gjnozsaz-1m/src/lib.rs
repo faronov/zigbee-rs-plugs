@@ -9,6 +9,7 @@ pub const PROTECTION_CONFIG: ProtectionConfig = ProtectionConfig::DEFAULT;
 
 pub const PRODUCT: ProductProfile = ProductProfile {
     slug: "tz3000-gjnozsaz-1m",
+    model: "TS011F-gjnozsaz",
     stock_manufacturer: Some("_TZ3000_gjnozsaz"),
     stock_model: "TS011F",
     flash: TLSR8258_1M_LAYOUT,

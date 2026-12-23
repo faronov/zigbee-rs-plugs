@@ -1,7 +1,7 @@
 # zigbee-rs-plugs
 
 Pure-Rust, heap-free smart-plug products built on
-[`zigbee-rs@d53beb5`](https://github.com/faronov/zigbee-rs/tree/d53beb52b19ced351c056550085fbddbde1485ea).
+[`zigbee-rs@51931cc`](https://github.com/faronov/zigbee-rs/tree/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25).
 
 The repository is the plug side of the core's cross-platform application
 model. It keeps application/profile behavior, product policy,
@@ -20,9 +20,9 @@ product policy/storage + board resources + platform MAC/HAL
 ## Cross-platform application model
 
 [`plug-router-app`](apps/plug-router/) contains the shared smart-plug lifecycle:
-relay and OnOff reconciliation, restart policy, 100 ms On/Off processing,
-wear-bounded application checkpoints, network-status mapping, and relay-off
-factory-reset ordering. Protection, relay, button and watchdog policy live in
+relay and OnOff reconciliation, 100 ms On/Off processing, network-status
+mapping, and relay-off factory-reset ordering. Protection, relay, restart,
+stored state, button and watchdog policy live in
 [`plug-core`](plug-core/) and [`plug-controller`](plug-controller/) and run in
 the platform's control interrupt, independent of Zigbee.
 
@@ -87,6 +87,12 @@ this repository is hardware-qualified, and no OTA image is published.
 Four more products are described but disabled, each for a stated reason:
 [hardware catalog](docs/hardware.md#tlsr8258-product-matrix).
 
+The firmware reports `Zigbee-RS` / `TS011F-w0qqde0g` or `TS011F-gjnozsaz`, not
+the stock pair. Hubs match the stock pair to Tuya's own attributes and functions,
+which this firmware does not have. With its own names the plug needs no quirk or
+converter; what it does after a power cut is the standard
+[start-up setting](docs/safety.md#the-start-up-setting).
+
 `_TZ3000_gjnozsaz` exists with two flash geometries. A model or manufacturer
 string alone is not sufficient to select a safe image. Exact build commands,
 current measured sizes, partition constraints, and hardware gates are in
@@ -97,7 +103,7 @@ current measured sizes, partition constraints, and hardware gates are in
 ```text
 apps/plug-router/       shared cross-platform router plug application
 drivers/                metering-chip protocols and conversion
-plug-core/              safety guard, limits, settings, and records
+plug-core/              safety guard, limits, and clocks
 plug-controller/        control service: relay, button, LED, and watchdog policy
 zigbee-plug-profile/    reusable Smart Plug endpoint and ZCL mapping
 boards/                 fitted pins and exclusive physical resources
@@ -112,7 +118,7 @@ docs/                   architecture, hardware, evidence, and safety
 ## Development checkout
 
 The manifests pin every core/HAL dependency to immutable `zigbee-rs` commit
-[`d53beb52b19ced351c056550085fbddbde1485ea`](https://github.com/faronov/zigbee-rs/commit/d53beb52b19ced351c056550085fbddbde1485ea).
+[`51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25`](https://github.com/faronov/zigbee-rs/commit/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25).
 Cargo fetches that revision directly; an adjacent core checkout is not
 required.
 
@@ -146,7 +152,7 @@ The two firmware roots are validated separately:
   ```
 
 Development links in these documents intentionally target the reviewed
-[`d53beb5`](https://github.com/faronov/zigbee-rs/tree/d53beb52b19ced351c056550085fbddbde1485ea)
+[`51931cc`](https://github.com/faronov/zigbee-rs/tree/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25)
 core revision.
 Read [docs/safety.md](docs/safety.md) before connecting any programmer or
 load. Hardware and protocol provenance is listed in

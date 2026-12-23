@@ -63,6 +63,7 @@ pub const PROTECTION_CONFIG: ProtectionConfig = ProtectionConfig {
 
 pub const PRODUCT: ProductProfile = ProductProfile {
     slug: "zbeacon-ts011f-512k",
+    model: "TS011F-Zbeacon",
     stock_manufacturer: Some("Zbeacon"),
     stock_model: "TS011F",
     flash: TLSR8258_512K_LAYOUT,

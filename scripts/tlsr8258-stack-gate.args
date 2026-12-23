@@ -40,7 +40,7 @@ clean-restore=(RouterCore<.*>::activate_network|restore_steering_security_state|
 --chain-budget
 child-persist=(persist_children_if_dirty|clear_persisted_child_table|^<zigbee_runtime::child_store::ChildTableJournal<.*>::(store|write_record|clear|load|scan))=11264
 --chain-budget
-app-persist=(AppStateCheckpoint>::|^<zigbee_runtime::log_nv::LogStructuredNv<)=4352
+plug-state=^<zigbee_plug_controller::(state_log::StateLog|service::ControlService)<=5632
 --chain-budget
 security-replay-cache=^<zigbee_runtime::security_journal::SecurityStateJournal<=11008
 --chain-budget
@@ -49,6 +49,11 @@ steering-rejoin=(start_or_resume_steering|secure_rejoin|rejoin_with|start_fresh_
 secured-receive=(process_incoming_aps_frame_with_data_persistence|aps_decrypt_incoming|process_incoming_nwk_frame_from_with_replay_commit|NwkSecurity>::decrypt_with|authenticate_incoming)=13312
 --chain-budget
 factory-reset-leave=(factory_reset|nlme_leave|handle_mgmt_leave_req|complete_pending_factory_reset)=8192
+
+# The flash voltage guard is called through a pointer. The plug installs exactly
+# one, and the control interrupt reaches it when it stores an inhibit.
+--indirect-edge
+^tlsr8258_hal::flash::ensure_safe_flash$=^tlsr8258_hal::adc::adc_flash_voltage_guard$
 
 # Reviewed functions with unresolved indirect call sites (dyn FnMut / cluster
 # vtables / flash guard hooks). Any new one fails the gate.
@@ -76,8 +81,6 @@ factory-reset-leave=(factory_reset|nlme_leave|handle_mgmt_leave_req|complete_pen
 ^<zigbee_runtime::zcl_dispatch::LocalZclCtx<\.\.>>::(apply_configure_reporting|dispatch|reset_zcl_to_factory_defaults)$
 --allow-unresolved
 ^<zigbee_runtime::zcl_dispatch::LocalZclCtx<\.\.>>::with_cluster(_mut|_for_direction)?::<.*<\.\.>::dispatch_inner::\{closure#\d+\}>$
---allow-unresolved
-^tlsr8258_hal::flash::ensure_safe_flash$
 --allow-unresolved
 ^zigbee_aps::apsde::aps_decrypt_incoming::<zigbee_mac::soft_mac::SoftMacCore<\.\.>>$
 --allow-unresolved

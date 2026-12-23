@@ -9,7 +9,7 @@
 //!   reading, whatever the main loop is doing.
 //! - Silence or contradictory readings open it too.
 //! - Each of these latches a [`Fault`] that only [`SafetyGuard::acknowledge`]
-//!   clears. The main loop stores it, so it survives a power cut.
+//!   clears.
 //!
 //! While the relay is open nothing latches: there is no load to protect, and a
 //! night of over-voltage must not leave a plug dead that was off anyway.
@@ -29,12 +29,12 @@ const FRESH_MS: u32 = 3_000;
 pub const METER_SILENCE_MS: u32 = 10_000;
 /// How long an On waits for the meter before it is dropped.
 pub const CLOSE_WAIT_MS: u32 = 10_000;
-/// The same for the relay state before a restart. A grid that returns weak
-/// must not leave a freezer off for good.
+/// The same after a restart. A grid that returns weak must not leave a freezer
+/// off for good.
 pub const RESTORE_WAIT_MS: u32 = 600_000;
-/// A violation that ended is still stored as a risk for this long, which
-/// bounds the flash writes of a load that hovers around a limit.
-const RISK_HOLD_MS: u32 = 60_000;
+/// Time the relay must be closed without any trouble before a restart may
+/// close it again.
+pub const SETTLED_MS: u32 = 10_000;
 
 /// Why the relay is latched open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,23 +52,14 @@ pub enum Fault {
     InterruptedViolation = 7,
     /// The watchdog reset the plug repeatedly.
     RepeatedResets = 8,
-    /// The stored state could not be read.
-    StateUnreadable = 9,
+    /// The stored state could not be read or written.
+    Storage = 9,
 }
 
 impl Fault {
-    /// Stored code; 0 means no fault.
-    pub const fn code(fault: Option<Self>) -> u8 {
-        match fault {
-            Some(fault) => fault as u8,
-            None => 0,
-        }
-    }
-
-    /// `Err` for a code this firmware does not know.
-    pub const fn from_code(code: u8) -> Result<Option<Self>, UnknownFault> {
-        Ok(Some(match code {
-            0 => return Ok(None),
+    /// `None` for a code this firmware does not know.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
             1 => Self::UnderVoltage,
             2 => Self::OverVoltage,
             3 => Self::OverCurrent,
@@ -77,14 +68,11 @@ impl Fault {
             6 => Self::MeterImplausible,
             7 => Self::InterruptedViolation,
             8 => Self::RepeatedResets,
-            9 => Self::StateUnreadable,
-            _ => return Err(UnknownFault),
-        }))
+            9 => Self::Storage,
+            _ => return None,
+        })
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnknownFault;
 
 /// One plausible meter reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +82,7 @@ pub struct Reading {
     pub active_power_mw: i32,
 }
 
+/// Limits exceeded without a break since `since_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Violation {
     fault: Fault,
@@ -101,18 +90,26 @@ struct Violation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Closing {
+    until_ms: u32,
+    /// After a restart, not a new command.
+    restores: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SafetyGuard {
     config: ProtectionConfig,
     relay_on: bool,
-    /// An accepted On that still waits for the meter, with its deadline.
-    closing_until_ms: Option<u32>,
+    /// An On that still waits for the meter.
+    closing: Option<Closing>,
     latched: Option<Fault>,
     violation: Option<Violation>,
-    /// Last violation that must not be forgotten by a power cut.
-    risk_seen_ms: Option<u32>,
     last_reading_ms: u32,
     safe_readings: u8,
     implausible_readings: u8,
+    /// Last moment that was not healthy.
+    trouble_ms: u32,
+    closed_ms: u32,
 }
 
 impl SafetyGuard {
@@ -121,13 +118,15 @@ impl SafetyGuard {
         Self {
             config,
             relay_on: false,
-            closing_until_ms: None,
+            closing: None,
             latched: None,
             violation: None,
-            risk_seen_ms: None,
-            last_reading_ms: now_ms,
+            // Not fresh: no reading arrived yet.
+            last_reading_ms: now_ms.wrapping_sub(FRESH_MS),
             safe_readings: 0,
             implausible_readings: 0,
+            trouble_ms: now_ms,
+            closed_ms: now_ms,
         }
     }
 
@@ -138,20 +137,61 @@ impl SafetyGuard {
 
     /// The relay is on, or will be as soon as the meter allows it.
     pub const fn wants_on(&self) -> bool {
-        self.relay_on || self.closing_until_ms.is_some()
+        self.relay_on || self.closing.is_some()
     }
 
     pub const fn fault(&self) -> Option<Fault> {
         self.latched
     }
 
-    /// A limit is, or was a moment ago, exceeded with the relay closed. Losing
-    /// power now must not lead to a silent restart.
+    /// The fault a restart at this moment must find: a latched one, or a
+    /// current, power or voltage above its limit that has not tripped yet.
     ///
-    /// Under-voltage is left out: every power cut looks like one while the
-    /// supply runs down, and the plug would stay off after each of them.
-    pub const fn at_risk(&self) -> bool {
-        self.risk_seen_ms.is_some()
+    /// Under-voltage counts only once it tripped. Every power cut looks like
+    /// one while the supply runs down.
+    pub const fn inhibit(&self) -> Option<Fault> {
+        match (self.latched, self.violation) {
+            (Some(fault), _) => Some(fault),
+            (None, Some(violation))
+                if self.relay_on && !matches!(violation.fault, Fault::UnderVoltage) =>
+            {
+                Some(Fault::InterruptedViolation)
+            }
+            _ => None,
+        }
+    }
+
+    /// A stored "on" is still true: the relay is closed, or waits to close
+    /// after a restart, and nothing speaks against closing it again.
+    pub const fn keeps_on(&self) -> bool {
+        let restoring = matches!(self.closing, Some(Closing { restores: true, .. }));
+        (self.relay_on || restoring) && self.inhibit().is_none()
+    }
+
+    /// The relay has been closed for long enough, without any trouble, to be
+    /// stored as "on".
+    pub const fn is_settled(&self, now_ms: u32) -> bool {
+        self.is_clean(now_ms)
+            && now_ms.wrapping_sub(self.closed_ms) >= SETTLED_MS
+            && self.healthy_ms(now_ms) >= SETTLED_MS
+    }
+
+    /// The relay is closed, the meter answers, and no limit of any kind is
+    /// exceeded.
+    pub const fn is_clean(&self, now_ms: u32) -> bool {
+        self.relay_on && self.healthy_now(now_ms)
+    }
+
+    /// How long the meter has worked without a violation or a fault.
+    pub const fn healthy_ms(&self, now_ms: u32) -> u32 {
+        now_ms.wrapping_sub(self.trouble_ms)
+    }
+
+    const fn healthy_now(&self, now_ms: u32) -> bool {
+        self.latched.is_none()
+            && self.violation.is_none()
+            && self.implausible_readings == 0
+            && now_ms.wrapping_sub(self.last_reading_ms) < FRESH_MS
     }
 
     /// The meter gives no usable readings.
@@ -171,14 +211,25 @@ impl SafetyGuard {
             return;
         };
         self.safe_readings = 0;
-        let since_ms = match self.violation {
-            Some(violation) => violation.since_ms,
-            None => now_ms,
-        };
-        self.violation = Some(Violation { fault, since_ms });
-        if self.relay_on && !matches!(fault, Fault::UnderVoltage) {
-            self.risk_seen_ms = Some(now_ms);
-        }
+        self.violation = Some(match self.violation {
+            // One delay for all limits, and an overload seen once is not
+            // forgotten because the voltage then sags.
+            Some(Violation {
+                fault: seen,
+                since_ms,
+            }) => Violation {
+                fault: if matches!(fault, Fault::UnderVoltage) {
+                    seen
+                } else {
+                    fault
+                },
+                since_ms,
+            },
+            None => Violation {
+                fault,
+                since_ms: now_ms,
+            },
+        });
     }
 
     /// A reading arrived that cannot be true.
@@ -188,6 +239,12 @@ impl SafetyGuard {
         if self.relay_on && self.implausible_readings >= IMPLAUSIBLE_READINGS {
             self.latch(Fault::MeterImplausible);
         }
+    }
+
+    /// The meter did not answer in time. Silence has its own deadline; here it
+    /// only breaks the row of readings that closing needs.
+    pub const fn on_lost(&mut self) {
+        self.safe_readings = 0;
     }
 
     /// Enforce every deadline.
@@ -209,20 +266,15 @@ impl SafetyGuard {
             // clock's wrap.
             self.last_reading_ms = now_ms.wrapping_sub(METER_SILENCE_MS);
         }
-
-        if let Some(seen_ms) = self.risk_seen_ms
-            && self.violation.is_none()
-            && now_ms.wrapping_sub(seen_ms) >= RISK_HOLD_MS
-        {
-            self.risk_seen_ms = None;
+        if !self.healthy_now(now_ms) {
+            self.trouble_ms = now_ms;
         }
 
-        if let Some(until_ms) = self.closing_until_ms {
+        if let Some(closing) = self.closing {
             if self.may_close() {
-                self.closing_until_ms = None;
-                self.relay_on = true;
-            } else if now_ms.wrapping_sub(until_ms) <= i32::MAX as u32 {
-                self.closing_until_ms = None;
+                self.close_now(now_ms);
+            } else if now_ms.wrapping_sub(closing.until_ms) <= i32::MAX as u32 {
+                self.closing = None;
             }
         }
     }
@@ -237,26 +289,35 @@ impl SafetyGuard {
         if self.latched.is_some() || self.violation.is_some() || self.implausible_readings != 0 {
             return self.relay_on;
         }
-        self.close(now_ms, CLOSE_WAIT_MS);
+        self.close(now_ms, CLOSE_WAIT_MS, false);
         true
     }
 
-    /// Close the relay again after a restart, once the meter allows it.
+    /// Close the relay after a restart, once the meter allows it.
     pub const fn restore(&mut self, now_ms: u32) {
         if self.latched.is_none() {
-            self.close(now_ms, RESTORE_WAIT_MS);
+            self.close(now_ms, RESTORE_WAIT_MS, true);
         }
     }
 
-    const fn close(&mut self, now_ms: u32, wait_ms: u32) {
+    const fn close(&mut self, now_ms: u32, wait_ms: u32, restores: bool) {
         if self.relay_on {
             return;
         }
         if self.may_close() {
-            self.relay_on = true;
+            self.close_now(now_ms);
         } else {
-            self.closing_until_ms = Some(now_ms.wrapping_add(wait_ms));
+            self.closing = Some(Closing {
+                until_ms: now_ms.wrapping_add(wait_ms),
+                restores,
+            });
         }
+    }
+
+    const fn close_now(&mut self, now_ms: u32) {
+        self.closing = None;
+        self.relay_on = true;
+        self.closed_ms = now_ms;
     }
 
     /// Open the relay and hold it open until [`acknowledge`](Self::acknowledge).
@@ -276,8 +337,7 @@ impl SafetyGuard {
 
     const fn open(&mut self) {
         self.relay_on = false;
-        self.closing_until_ms = None;
-        self.risk_seen_ms = None;
+        self.closing = None;
     }
 
     const fn may_close(&self) -> bool {
@@ -288,59 +348,42 @@ impl SafetyGuard {
     }
 }
 
-/// What the plug knows about its last life when it starts.
+/// How the chip started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupCause {
     PowerOn,
-    /// The chip was reset without losing power. Nothing in the firmware resets
-    /// it on purpose, so this was the watchdog.
-    WatchdogReset {
-        fault: Option<Fault>,
-        at_risk: bool,
+    /// Reset without losing power. Nothing in the firmware resets the chip on
+    /// purpose, so this was the watchdog.
+    Reset {
+        /// The last interrupt saw the relay closed and nothing wrong.
+        was_clean: bool,
     },
 }
 
-/// Guard state in two scratch bytes that only a power cycle clears.
+/// Two scratch bytes that a watchdog reset keeps and a power cycle clears.
 ///
-/// The interrupt updates them, so a watchdog reset cannot lose a trip the main
-/// loop had no time to store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetainedMark(u8);
+/// The interrupt keeps [`CLEAN`](Self::CLEAN) there exactly while the relay is
+/// closed and nothing is wrong. Any other value, readable or not, means "do
+/// not close again".
+pub struct RetainedMark;
 
 impl RetainedMark {
-    const VALID: u8 = 0x80;
-    const AT_RISK: u8 = 0x40;
-    const FAULT: u8 = 0x0F;
+    pub const CLEAN: [u8; 2] = [0xA6, 0x59];
+    pub const OTHER: [u8; 2] = [0x3C, 0xC3];
 
-    pub const fn of(guard: &SafetyGuard) -> Self {
-        let risk = if guard.at_risk() { Self::AT_RISK } else { 0 };
-        Self(Self::VALID | risk | Fault::code(guard.latched))
+    pub const fn of(clean: bool) -> [u8; 2] {
+        if clean { Self::CLEAN } else { Self::OTHER }
     }
 
-    /// The value and its complement.
-    pub const fn bytes(self) -> [u8; 2] {
-        [self.0, !self.0]
-    }
-
-    /// Both bytes are zero after a power cycle. Anything else that does not
-    /// verify is a reset with unknown state, and is treated as a fault.
-    pub const fn startup_cause(bytes: [u8; 2]) -> StartupCause {
-        let [value, complement] = bytes;
-        if value == 0 && complement == 0 {
-            return StartupCause::PowerOn;
-        }
-        if value != !complement || value & Self::VALID == 0 {
-            return StartupCause::WatchdogReset {
-                fault: Some(Fault::StateUnreadable),
-                at_risk: false,
-            };
-        }
-        StartupCause::WatchdogReset {
-            fault: match Fault::from_code(value & Self::FAULT) {
-                Ok(fault) => fault,
-                Err(UnknownFault) => Some(Fault::StateUnreadable),
+    /// `watchdog_flag` is the hardware's own record of a watchdog reset, `None`
+    /// if it cannot be read. A reset it does not confirm is never clean, and a
+    /// missing mark does not turn a confirmed one into a power-on.
+    pub const fn startup_cause(watchdog_flag: bool, mark: [u8; 2]) -> StartupCause {
+        match (watchdog_flag, mark) {
+            (false, [0, 0]) => StartupCause::PowerOn,
+            (flag, [first, second]) => StartupCause::Reset {
+                was_clean: flag && first == Self::CLEAN[0] && second == Self::CLEAN[1],
             },
-            at_risk: value & Self::AT_RISK != 0,
         }
     }
 }
@@ -359,22 +402,27 @@ mod tests {
         current_ma: 20_000,
         ..GOOD
     };
-    const HIGH_VOLTAGE: Reading = Reading {
-        voltage_mv: 261_000,
-        ..GOOD
-    };
-    const LOW_VOLTAGE: Reading = Reading {
+    const SAG: Reading = Reading {
         voltage_mv: 170_000,
         ..GOOD
     };
+    /// A stalled motor: the load pulls the supply down.
+    const SAG_AND_OVERLOAD: Reading = Reading {
+        voltage_mv: 170_000,
+        current_ma: 20_000,
+        active_power_mw: 3_000_000,
+    };
 
-    /// The interrupt: a tick every 10 ms and a reading every second.
-    struct Interrupt {
+    struct Sim {
         guard: SafetyGuard,
         now_ms: u32,
     }
 
-    impl Interrupt {
+    impl Sim {
+        fn new() -> Self {
+            Self::at(0)
+        }
+
         fn at(now_ms: u32) -> Self {
             Self {
                 guard: SafetyGuard::new(CONFIG, now_ms),
@@ -383,13 +431,14 @@ mod tests {
         }
 
         fn closed() -> Self {
-            let mut interrupt = Self::at(0);
-            assert!(interrupt.guard.request(0, true));
-            interrupt.run(3_000, Some(GOOD));
-            assert!(interrupt.guard.relay_on());
-            interrupt
+            let mut sim = Self::new();
+            sim.run(3_000, Some(GOOD));
+            assert!(sim.guard.request(sim.now_ms, true));
+            assert!(sim.guard.relay_on());
+            sim
         }
 
+        /// 10 ms ticks with a reading every second.
         fn run(&mut self, duration_ms: u32, reading: Option<Reading>) {
             for _ in 0..duration_ms / 10 {
                 self.now_ms = self.now_ms.wrapping_add(10);
@@ -401,48 +450,61 @@ mod tests {
                 self.guard.tick(self.now_ms);
             }
         }
+    }
 
-        fn request(&mut self, on: bool) -> bool {
-            self.guard.request(self.now_ms, on)
+    #[test]
+    fn closing_waits_for_three_readings_in_a_row() {
+        let mut sim = Sim::new();
+        assert!(sim.guard.request(0, true));
+        sim.run(2_990, Some(GOOD));
+        assert!(!sim.guard.relay_on() && sim.guard.wants_on());
+        sim.run(10, Some(GOOD));
+        assert!(sim.guard.relay_on());
+
+        // A lost answer or a contradictory one starts the row again.
+        for spoil in [SafetyGuard::on_lost, SafetyGuard::on_implausible] {
+            let mut sim = Sim::new();
+            sim.run(2_000, Some(GOOD));
+            spoil(&mut sim.guard);
+            sim.run(2_000, Some(GOOD));
+            assert!(sim.guard.request(sim.now_ms, true));
+            assert!(!sim.guard.relay_on());
+            sim.run(1_000, Some(GOOD));
+            assert!(sim.guard.relay_on());
         }
     }
 
     #[test]
-    fn the_relay_closes_only_after_consecutive_fresh_safe_readings() {
-        let mut interrupt = Interrupt::at(0);
-        assert!(interrupt.request(true));
-        assert!(!interrupt.guard.relay_on());
-        interrupt.run(2_990, Some(GOOD));
-        assert!(!interrupt.guard.relay_on(), "two readings are not enough");
-        interrupt.run(10, Some(GOOD));
-        assert!(interrupt.guard.relay_on());
+    fn an_on_that_never_gets_readings_is_dropped() {
+        let mut sim = Sim::new();
+        assert!(sim.guard.request(0, true));
+        sim.run(CLOSE_WAIT_MS, None);
+        assert!(!sim.guard.wants_on());
+        sim.run(5_000, Some(GOOD));
+        assert!(!sim.guard.relay_on());
 
-        // Old readings do not count.
-        interrupt.request(false);
-        interrupt.run(4_000, None);
-        assert!(interrupt.request(true));
-        assert!(!interrupt.guard.relay_on());
+        // After a restart it waits for a weak grid.
+        let mut sim = Sim::new();
+        sim.guard.restore(0);
+        sim.run(RESTORE_WAIT_MS - 10_000, Some(SAG));
+        assert!(!sim.guard.relay_on() && sim.guard.wants_on());
+        sim.run(4_000, Some(GOOD));
+        assert!(sim.guard.relay_on());
     }
 
     #[test]
-    fn an_on_that_never_gets_a_safe_reading_is_dropped() {
-        let mut interrupt = Interrupt::at(0);
-        interrupt.request(true);
-        interrupt.run(CLOSE_WAIT_MS - 10, None);
-        assert!(interrupt.guard.wants_on());
-        interrupt.run(10, None);
-        assert!(!interrupt.guard.wants_on());
-        interrupt.run(10_000, Some(GOOD));
-        assert!(!interrupt.guard.relay_on());
-        assert_eq!(interrupt.guard.fault(), None);
-    }
-
-    #[test]
-    fn a_violation_trips_after_its_own_delay_without_further_readings() {
+    fn a_violation_trips_five_seconds_after_the_first_bad_reading() {
         for (reading, fault) in [
             (OVERLOAD, Fault::OverCurrent),
-            (HIGH_VOLTAGE, Fault::OverVoltage),
-            (LOW_VOLTAGE, Fault::UnderVoltage),
+            (SAG, Fault::UnderVoltage),
+            (SAG_AND_OVERLOAD, Fault::OverCurrent),
+            (
+                Reading {
+                    voltage_mv: 261_000,
+                    ..GOOD
+                },
+                Fault::OverVoltage,
+            ),
             (
                 Reading {
                     active_power_mw: 3_700_000,
@@ -451,197 +513,153 @@ mod tests {
                 Fault::OverPower,
             ),
         ] {
-            let mut interrupt = Interrupt::closed();
-            interrupt.run(1_000, Some(reading));
-            // The meter goes silent right after the first bad reading.
-            interrupt.run(CONFIG.trip_delay_ms - 10, None);
-            assert!(interrupt.guard.relay_on());
-            interrupt.run(10, None);
-            assert!(!interrupt.guard.relay_on());
-            assert_eq!(interrupt.guard.fault(), Some(fault));
+            let mut sim = Sim::closed();
+            sim.run(1_000 + CONFIG.trip_delay_ms - 10, Some(reading));
+            assert!(sim.guard.relay_on(), "{fault:?}");
+            sim.run(10, Some(reading));
+            assert!(!sim.guard.relay_on());
+            assert_eq!(sim.guard.fault(), Some(fault));
         }
     }
 
     #[test]
-    fn a_load_that_hovers_around_the_limit_still_trips() {
-        let mut interrupt = Interrupt::closed();
-        for second in 0..6 {
-            interrupt.run(1_000, Some(if second % 2 == 0 { OVERLOAD } else { GOOD }));
+    fn one_good_reading_does_not_restart_the_delay_but_two_end_it() {
+        let mut sim = Sim::closed();
+        for _ in 0..2 {
+            sim.run(1_000, Some(OVERLOAD));
+            sim.run(1_000, Some(GOOD));
         }
-        assert_eq!(interrupt.guard.fault(), Some(Fault::OverCurrent));
-    }
+        sim.run(2_000, Some(OVERLOAD));
+        assert_eq!(sim.guard.fault(), Some(Fault::OverCurrent));
 
-    #[test]
-    fn a_short_peak_does_not_trip() {
-        let mut interrupt = Interrupt::closed();
-        interrupt.run(2_000, Some(OVERLOAD));
-        interrupt.run(60_000, Some(GOOD));
-        assert!(interrupt.guard.relay_on());
-        assert_eq!(interrupt.guard.fault(), None);
-    }
-
-    #[test]
-    fn an_on_is_refused_while_a_limit_is_exceeded() {
-        let mut interrupt = Interrupt::at(0);
-        interrupt.run(4_000, Some(HIGH_VOLTAGE));
-        assert!(!interrupt.request(true));
-        assert!(!interrupt.guard.wants_on());
-
-        // The same with the relay closed first, then switched off and on.
-        let mut interrupt = Interrupt::closed();
-        interrupt.run(1_000, Some(HIGH_VOLTAGE));
-        assert!(interrupt.request(false));
-        assert!(!interrupt.request(true));
-        interrupt.run(3_000, Some(GOOD));
-        assert!(interrupt.request(true));
-        assert!(interrupt.guard.relay_on());
-    }
-
-    #[test]
-    fn a_limit_exceeded_with_the_relay_open_latches_nothing() {
-        for reading in [HIGH_VOLTAGE, LOW_VOLTAGE] {
-            let mut interrupt = Interrupt::at(0);
-            interrupt.run(3_600_000, Some(reading));
-            assert_eq!(interrupt.guard.fault(), None);
-            assert!(!interrupt.guard.at_risk());
-            interrupt.run(3_000, Some(GOOD));
-            assert!(interrupt.request(true));
-            assert!(interrupt.guard.relay_on());
+        let mut sim = Sim::closed();
+        for _ in 0..10 {
+            sim.run(2_000, Some(OVERLOAD));
+            sim.run(2_000, Some(GOOD));
         }
+        assert!(sim.guard.relay_on());
     }
 
+    /// An overload must inhibit a restart from its first reading on, also when
+    /// it pulls the voltage below its own limit.
     #[test]
-    fn silence_opens_a_closed_relay_and_latches() {
-        let mut interrupt = Interrupt::closed();
-        interrupt.run(METER_SILENCE_MS - 10, None);
-        assert!(interrupt.guard.relay_on());
-        interrupt.run(10, None);
-        assert_eq!(interrupt.guard.fault(), Some(Fault::MeterSilent));
-        assert!(!interrupt.guard.relay_on());
-    }
-
-    #[test]
-    fn contradictory_readings_open_a_closed_relay_and_block_an_open_one() {
-        let mut interrupt = Interrupt::closed();
-        interrupt.guard.on_implausible();
-        interrupt.guard.on_implausible();
-        interrupt.run(1_000, Some(GOOD));
-        assert!(interrupt.guard.relay_on(), "two glitches are tolerated");
-        for _ in 0..3 {
-            interrupt.guard.on_implausible();
+    fn an_overload_inhibits_a_restart_at_any_voltage() {
+        for reading in [OVERLOAD, SAG_AND_OVERLOAD] {
+            let mut sim = Sim::closed();
+            sim.run(1_000, Some(reading));
+            assert!(sim.guard.relay_on());
+            assert_eq!(sim.guard.inhibit(), Some(Fault::InterruptedViolation));
+            assert!(!sim.guard.keeps_on());
+            // A sag that follows does not hide it.
+            sim.run(1_000, Some(SAG));
+            assert_eq!(sim.guard.inhibit(), Some(Fault::InterruptedViolation));
         }
-        assert_eq!(interrupt.guard.fault(), Some(Fault::MeterImplausible));
-
-        interrupt.guard.acknowledge();
-        interrupt.guard.on_implausible();
-        assert!(!interrupt.request(true));
+        let mut sim = Sim::closed();
+        sim.run(1_000, Some(SAG));
+        assert_eq!(sim.guard.inhibit(), None, "every power cut looks like this");
+        assert!(sim.guard.keeps_on());
+        assert!(!sim.guard.is_clean(sim.now_ms), "but it is not clean");
     }
 
     #[test]
-    fn a_latched_fault_ignores_requests_until_it_is_acknowledged() {
-        let mut interrupt = Interrupt::closed();
-        interrupt.run(6_000, Some(OVERLOAD));
-        assert_eq!(interrupt.guard.fault(), Some(Fault::OverCurrent));
-        interrupt.run(600_000, Some(GOOD));
-        assert!(!interrupt.request(true));
-        interrupt.guard.restore(interrupt.now_ms);
-        interrupt.run(10_000, Some(GOOD));
-        assert!(!interrupt.guard.relay_on());
+    fn a_silent_or_contradictory_meter_opens_the_relay() {
+        let mut sim = Sim::closed();
+        sim.run(METER_SILENCE_MS - 10, None);
+        assert!(sim.guard.relay_on());
+        assert!(!sim.guard.is_clean(sim.now_ms));
+        sim.run(10, None);
+        assert_eq!(sim.guard.fault(), Some(Fault::MeterSilent));
 
-        interrupt.guard.acknowledge();
-        interrupt.run(10_000, Some(GOOD));
-        assert!(!interrupt.guard.relay_on(), "acknowledging never closes");
-        assert!(interrupt.request(true));
-        assert!(interrupt.guard.relay_on());
+        let mut sim = Sim::closed();
+        sim.guard.on_implausible();
+        sim.guard.on_implausible();
+        assert!(sim.guard.relay_on());
+        sim.guard.on_implausible();
+        assert_eq!(sim.guard.fault(), Some(Fault::MeterImplausible));
+        assert!(!sim.guard.relay_on());
     }
 
     #[test]
-    fn an_exceeded_limit_is_a_stored_risk_except_under_voltage() {
-        let mut interrupt = Interrupt::closed();
-        interrupt.run(1_000, Some(OVERLOAD));
-        assert!(interrupt.guard.at_risk());
-        interrupt.run(50_000, Some(GOOD));
-        assert!(interrupt.guard.at_risk());
-        interrupt.run(20_000, Some(GOOD));
-        assert!(!interrupt.guard.at_risk());
-
-        interrupt.run(1_000, Some(LOW_VOLTAGE));
-        assert!(!interrupt.guard.at_risk());
+    fn a_fault_refuses_every_on_until_acknowledged() {
+        let mut sim = Sim::closed();
+        sim.run(7_000, Some(OVERLOAD));
+        sim.run(5_000, Some(GOOD));
+        assert!(!sim.guard.request(sim.now_ms, true));
+        sim.guard.restore(sim.now_ms);
+        assert!(!sim.guard.wants_on());
+        sim.guard.acknowledge();
+        assert!(!sim.guard.wants_on());
+        assert!(sim.guard.request(sim.now_ms, true));
+        assert!(!sim.guard.relay_on(), "needs new readings");
+        sim.run(3_000, Some(GOOD));
+        assert!(sim.guard.relay_on());
     }
 
     #[test]
-    fn deadlines_survive_a_clock_wrap() {
-        let mut interrupt = Interrupt::at(u32::MAX - 1_295);
-        interrupt.guard.restore(interrupt.now_ms);
-        for _ in 0..3 {
-            interrupt.run(1_000, None);
-            interrupt.guard.on_reading(interrupt.now_ms, GOOD);
+    fn on_is_refused_while_a_limit_is_exceeded_and_nothing_latches_when_open() {
+        let mut sim = Sim::new();
+        sim.run(60_000, Some(SAG));
+        assert_eq!(sim.guard.fault(), None);
+        assert_eq!(sim.guard.inhibit(), None);
+        assert!(!sim.guard.request(sim.now_ms, true));
+    }
+
+    #[test]
+    fn the_relay_settles_after_ten_undisturbed_seconds() {
+        let mut sim = Sim::closed();
+        sim.run(SETTLED_MS - 10, Some(GOOD));
+        assert!(!sim.guard.is_settled(sim.now_ms));
+        sim.run(10, Some(GOOD));
+        assert!(sim.guard.is_settled(sim.now_ms));
+        // Any violation starts it again.
+        sim.run(1_000, Some(SAG));
+        assert!(!sim.guard.is_settled(sim.now_ms));
+        sim.run(2_000 + SETTLED_MS - 20, Some(GOOD));
+        assert!(!sim.guard.is_settled(sim.now_ms));
+        sim.run(10, Some(GOOD));
+        assert!(sim.guard.is_settled(sim.now_ms));
+    }
+
+    #[test]
+    fn health_needs_a_working_meter_even_with_the_relay_open() {
+        let mut sim = Sim::new();
+        sim.run(100_000, None);
+        assert_eq!(sim.guard.healthy_ms(sim.now_ms), 0);
+        sim.run(61_000, Some(GOOD));
+        assert_eq!(sim.guard.healthy_ms(sim.now_ms), 60_010);
+    }
+
+    #[test]
+    fn every_deadline_survives_the_clock_wrap() {
+        let start = u32::MAX - 4_295;
+        let mut sim = Sim::at(start - start % 1_000);
+        sim.run(3_000, Some(GOOD));
+        assert!(sim.guard.request(sim.now_ms, true));
+        for _ in 0..6 {
+            sim.guard.on_reading(sim.now_ms, OVERLOAD);
+            sim.run(1_000, None);
         }
-        interrupt.guard.tick(interrupt.now_ms);
-        assert!(interrupt.guard.relay_on());
-        interrupt.run(METER_SILENCE_MS, None);
-        assert_eq!(interrupt.guard.fault(), Some(Fault::MeterSilent));
+        assert_eq!(sim.guard.fault(), Some(Fault::OverCurrent));
     }
 
     #[test]
-    fn weeks_of_silence_never_look_fresh() {
-        let mut guard = SafetyGuard::new(CONFIG, 0);
-        let mut now_ms = 0u32;
-        for _ in 0..200 {
-            now_ms = now_ms.wrapping_add(50_000_000);
-            guard.tick(now_ms);
-            assert!(guard.meter_lost(now_ms));
+    fn only_a_confirmed_watchdog_reset_with_a_whole_mark_is_clean() {
+        use StartupCause::{PowerOn, Reset};
+        let clean = RetainedMark::CLEAN;
+        for (flag, mark, expected) in [
+            (false, [0, 0], PowerOn),
+            (true, clean, Reset { was_clean: true }),
+            (false, clean, Reset { was_clean: false }),
+            (true, [0, 0], Reset { was_clean: false }),
+            (true, RetainedMark::OTHER, Reset { was_clean: false }),
+            (
+                true,
+                [clean[0], RetainedMark::OTHER[1]],
+                Reset { was_clean: false },
+            ),
+            (true, [0xFF, 0xFF], Reset { was_clean: false }),
+        ] {
+            assert_eq!(RetainedMark::startup_cause(flag, mark), expected);
         }
-    }
-
-    #[test]
-    fn retained_marks_tell_a_reset_from_a_power_cycle() {
-        assert_eq!(RetainedMark::startup_cause([0, 0]), StartupCause::PowerOn);
-
-        let mut interrupt = Interrupt::closed();
-        let mark =
-            |guard: &SafetyGuard| RetainedMark::startup_cause(RetainedMark::of(guard).bytes());
-        assert_eq!(
-            mark(&interrupt.guard),
-            StartupCause::WatchdogReset {
-                fault: None,
-                at_risk: false
-            }
-        );
-        interrupt.run(1_000, Some(OVERLOAD));
-        assert_eq!(
-            mark(&interrupt.guard),
-            StartupCause::WatchdogReset {
-                fault: None,
-                at_risk: true
-            }
-        );
-        interrupt.run(6_000, Some(OVERLOAD));
-        assert_eq!(
-            mark(&interrupt.guard),
-            StartupCause::WatchdogReset {
-                fault: Some(Fault::OverCurrent),
-                at_risk: false
-            }
-        );
-
-        // Damaged marks are a fault, never a power-on.
-        for bytes in [[0xFF, 0xFF], [0x80, 0x00], [0x00, 0x7F], [0x8F, 0x70]] {
-            assert_eq!(
-                RetainedMark::startup_cause(bytes),
-                StartupCause::WatchdogReset {
-                    fault: Some(Fault::StateUnreadable),
-                    at_risk: false
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn fault_codes_round_trip() {
-        for code in 0..=9 {
-            assert_eq!(Fault::code(Fault::from_code(code).unwrap()), code);
-        }
-        assert_eq!(Fault::from_code(10), Err(UnknownFault));
     }
 }

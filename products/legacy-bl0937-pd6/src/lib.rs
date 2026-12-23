@@ -17,6 +17,7 @@ pub const PROTECTION_CONFIG: ProtectionConfig = ProtectionConfig::DEFAULT;
 
 pub const PRODUCT: ProductProfile = ProductProfile {
     slug: "legacy-bl0937-pd6",
+    model: "Plug-BL0937-PD6",
     stock_manufacturer: None,
     stock_model: "TS011F",
     flash: TLSR8258_1M_LAYOUT,

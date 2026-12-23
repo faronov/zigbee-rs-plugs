@@ -9,10 +9,10 @@ use core::{
 };
 
 use efr32mg21_brd4181a_plug::{RelayOutput, StatusLed, UserButton};
+use plug_efr32_proof::storage::ApplicationFlash;
 use plug_router_app::{LocalControl, PlugClock};
 use router_app::Supervisor;
 use zigbee_plug_controller::ControlService;
-use zigbee_plug_core::ProtectionConfig;
 
 const SERVICE_PERIOD_MS: u32 = 10;
 
@@ -20,7 +20,7 @@ struct Control {
     relay: RelayOutput,
     led: StatusLed,
     button: UserButton,
-    service: ControlService,
+    service: ControlService<ApplicationFlash>,
     last_service_ms: u32,
     last_reading_ms: u32,
 }
@@ -28,12 +28,13 @@ struct Control {
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static mut CONTROL: MaybeUninit<Control> = MaybeUninit::uninit();
 
-/// Consume the fixed GPIO resources. The relay stays open until the
-/// application restores its state.
+/// Consume the fixed GPIO resources and start the control interrupt. The relay
+/// is open and closes only on meter readings.
 pub fn init_local_control(
     mut relay: RelayOutput,
     mut led: StatusLed,
     button: UserButton,
+    service: ControlService<ApplicationFlash>,
     now_ms: u32,
 ) {
     relay.set_energized(false);
@@ -42,7 +43,7 @@ pub fn init_local_control(
         relay,
         led,
         button,
-        service: ControlService::new(ProtectionConfig::DEFAULT, now_ms),
+        service,
         last_service_ms: now_ms,
         last_reading_ms: now_ms,
     };
@@ -74,14 +75,20 @@ pub fn systick_1ms(now_ms: u32) {
     let outputs = control.service.tick(now_ms, control.button.is_pressed());
     control.relay.set_energized(outputs.relay_on);
     control.led.set(outputs.led_on);
-    // `outputs.feed_watchdog` is unused: this proof runs no watchdog.
+    control.service.secure(now_ms);
+    // This proof runs no watchdog, so `feed_watchdog` and `clean` are unused.
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EfrLocalControl;
 
 impl LocalControl for EfrLocalControl {
-    fn with_control<R>(&mut self, f: impl FnOnce(&mut ControlService, u32) -> R) -> R {
+    type Flash = ApplicationFlash;
+
+    fn with_control<R>(
+        &mut self,
+        f: impl FnOnce(&mut ControlService<ApplicationFlash>, u32) -> R,
+    ) -> R {
         if !INITIALIZED.load(Ordering::Acquire) {
             reset()
         }
@@ -93,6 +100,7 @@ impl LocalControl for EfrLocalControl {
             if !control.service.guard().relay_on() {
                 control.relay.set_energized(false);
             }
+            control.service.secure(now_ms);
             result
         })
     }

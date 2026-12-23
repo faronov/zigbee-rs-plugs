@@ -1,7 +1,7 @@
 //! BRD4181A/EFR32MG21 always-on End Device smart-plug portability proof.
 //!
 //! Shared OnOff, local control, reset ordering, reporting, synthetic meter,
-//! protection, LED policy, and checkpoint behavior live in the reusable plug
+//! protection, LED policy, and stored state live in the reusable plug
 //! crates. This file only assembles fixed EFR32 resources and capabilities.
 //!
 //! This image has not validated mains switching, metering, radio operation,
@@ -18,14 +18,15 @@ use embassy_executor::Spawner;
 use plug_efr32_proof::{
     meter::DevelopmentFixedMeter,
     profile::PlugProfile,
-    storage::{ApplicationStore, FlashStorageCell, SecurityStore},
+    storage::{ApplicationFlash, FlashStorageCell, SecurityStore},
 };
 use plug_router_app::{AlwaysOnEndDevicePlugApp, PlugStatus};
 use router_app::{AlwaysOnEndDeviceApp, NoDiagnostics, RouterParts};
 use static_cell::StaticCell;
 use zigbee_mac::efr32s2::{Efr32s2RadioPhy, Efr32s2SoftMac};
 use zigbee_nwk::DeviceType;
-use zigbee_plug_core::{PlugSettings, StartupCause};
+use zigbee_plug_controller::ControlService;
+use zigbee_plug_core::{ProtectionConfig, StartupCause};
 use zigbee_runtime::{
     ZigbeeDevice, node::ZigbeeNode, power::PowerMode, profile::ApplicationProfile, role::EndDevice,
 };
@@ -53,7 +54,6 @@ type SharedPlugApp = AlwaysOnEndDevicePlugApp<
     platform::EfrSupervisor,
     NoDiagnostics,
     DevelopmentFixedMeter,
-    ApplicationStore,
     platform::EfrPlugClock,
 >;
 
@@ -83,9 +83,8 @@ fn retain_proof_markers() {
     core::hint::black_box(&EFR32S2_MAC_SOFTWARE_AES_KAT);
 }
 
-fn open_storage(token: StorageToken) -> (ApplicationStore, &'static mut SecurityStore) {
-    let (application, security) = plug_efr32_proof::storage::open_storage(token, &FLASH_CELL)
-        .unwrap_or_else(|_| platform::reset());
+fn open_storage(token: StorageToken) -> (ApplicationFlash, &'static mut SecurityStore) {
+    let (application, security) = plug_efr32_proof::storage::open_storage(token, &FLASH_CELL);
     (application, SECURITY.init(security))
 }
 
@@ -116,7 +115,7 @@ async fn main(_spawner: Spawner) {
     log::warn!("meter is synthetic fixed zero-load development data");
     log::warn!("radio, entropy, AES hardware, sleep, and hardware operation are unvalidated");
 
-    let (application_store, security_store) = open_storage(storage);
+    let (application_flash, security_store) = open_storage(storage);
 
     let Ok(phy) = Efr32s2RadioPhy::new(radio) else {
         platform::reset()
@@ -174,23 +173,21 @@ async fn main(_spawner: Spawner) {
     )
     .unwrap_or_else(|_| platform::reset());
 
-    platform::init_local_control(
-        relay,
-        led.into_led(),
-        button.into_button(),
-        embassy_time::Instant::now().as_millis() as u32,
-    );
+    let now_ms = embassy_time::Instant::now().as_millis() as u32;
     // The proof has no watchdog, so every start is a plain one.
-    let app = AlwaysOnEndDevicePlugApp::new(
-        end_device,
-        PlugSettings::default(),
-        DevelopmentFixedMeter::new(),
-        application_store,
-        platform::EfrPlugClock,
+    let service = ControlService::start(
+        ProtectionConfig::DEFAULT,
+        application_flash,
         StartupCause::PowerOn,
+        now_ms,
     )
-    .unwrap_or_else(|_| platform::enter_fault());
-    let app = APP.init(app);
+    .unwrap_or_else(|_| platform::reset());
+    platform::init_local_control(relay, led.into_led(), button.into_button(), service, now_ms);
+    let app = APP.init(AlwaysOnEndDevicePlugApp::new(
+        end_device,
+        DevelopmentFixedMeter::new(),
+        platform::EfrPlugClock,
+    ));
 
     if app.initialize().await.is_err() {
         platform::enter_fault();

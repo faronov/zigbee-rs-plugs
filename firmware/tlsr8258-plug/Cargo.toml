@@ -33,7 +33,7 @@ tz3000-w0qqde0g = ["dep:tz3000-w0qqde0g"]
 # crate is excluded from the root workspace (see its own `[package]`
 # comment above), so it cannot use `workspace = true` field inheritance.
 # Every stack/HAL dependency is pinned to the reviewed core migration commit.
-zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea" }
+zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25" }
 # `default-features = false` on both `zigbee-zcl` and `zigbee-runtime`
 # drops the upstream `float32`/`float64` ZCL codec (unused by any smart-plug
 # cluster — all electrical/metering attributes are integer-scaled) and
@@ -41,22 +41,23 @@ zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb
 # `examples/telink-tlsr8258-router` wiring. `constrained-memory` is
 # deliberately NOT enabled: this is a mains-powered parent router, and no
 # child/route/neighbour table may be shrunk to save flash.
-zigbee-zcl = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea", default-features = false, features = ["constrained-memory"] }
+zigbee-zcl = { git = "https://github.com/faronov/zigbee-rs.git", rev = "51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25", default-features = false, features = ["constrained-memory"] }
 # Local endpoint tables only: the plug's endpoint 1 and the Green Power
 # endpoint 242. No routing capacity.
-zigbee-zdo = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea", features = ["compact-single-endpoint"] }
-zigbee-mac = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea", features = ["tlsr8258", "hardware-aes"] }
-zigbee-runtime = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea", default-features = false, features = ["router"] }
-router-app = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea", features = ["router"] }
+zigbee-zdo = { git = "https://github.com/faronov/zigbee-rs.git", rev = "51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25", features = ["compact-single-endpoint"] }
+zigbee-mac = { git = "https://github.com/faronov/zigbee-rs.git", rev = "51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25", features = ["tlsr8258", "hardware-aes"] }
+zigbee-runtime = { git = "https://github.com/faronov/zigbee-rs.git", rev = "51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25", default-features = false, features = ["router"] }
+router-app = { git = "https://github.com/faronov/zigbee-rs.git", rev = "51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25", features = ["router"] }
 
 # Platform.
-tlsr8258-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea" }
-tlsr8258-rt = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea" }
+tlsr8258-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25" }
+tlsr8258-rt = { git = "https://github.com/faronov/zigbee-rs.git", rev = "51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25" }
 
 # Application/profile (shared, generic — no product/board knowledge).
 zigbee-plug-core = { path = "../../plug-core" }
 zigbee-plug-profile = { path = "../../zigbee-plug-profile" }
 zigbee-plug-controller = { path = "../../plug-controller" }
+zigbee-plug-hardware = { path = "../../plug-hardware" }
 zigbee-plug-storage = { path = "../../plug-storage" }
 plug-router-app = { path = "../../apps/plug-router", features = ["router"] }
 

@@ -174,9 +174,19 @@ pub enum Evidence {
     PinMapOnly,
 }
 
+/// Manufacturer name in the Basic cluster of every product.
+pub const MANUFACTURER: &str = "Zigbee-RS";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProductProfile {
     pub slug: &'static str,
+    /// Model identifier this firmware reports, with [`MANUFACTURER`].
+    ///
+    /// Not the stock pair: hubs match that to Tuya's own attributes, for
+    /// example `0x8002` instead of the standard `StartUpOnOff`, and show
+    /// functions this firmware does not have.
+    pub model: &'static str,
+    /// What the stock firmware reports, to recognise the hardware.
     pub stock_manufacturer: Option<&'static str>,
     pub stock_model: &'static str,
     pub flash: FlashLayout,

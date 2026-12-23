@@ -9,8 +9,9 @@
 //!
 //! The handler must stay short. While it runs, a received frame waits for its
 //! acknowledgement, and the peer accepts that only some 30 us later than
-//! usual. A tick without a complete meter frame does no division and no
-//! allocation.
+//! usual. It divides only in the voltage check that some flash parts need before
+//! a write. It programs the flash only to make a trip, an
+//! overload or a changed relay durable; that can cost an acknowledgement.
 
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +22,8 @@ use tlsr8258_hal::gpio::Pin;
 use tlsr8258_hal::uart::Uart;
 use tlsr8258_hal::{mmio, pm, timer, watchdog};
 use zigbee_plug_controller::{ControlService, Outputs};
-use zigbee_plug_core::{Reading, RetainedMark, StartupCause, TickMillis};
+use zigbee_plug_core::{Fault, Reading, RetainedMark, StartupCause, TickMillis};
+use zigbee_plug_storage::flash::PlugStateFlash;
 
 use crate::product::{self, board};
 
@@ -34,8 +36,12 @@ const WATCHDOG_CLOCK_MHZ: u32 = timer::TICKS_PER_MS / 1_000;
 const _: () = assert!(watchdog::capture_value(WATCHDOG_PERIOD_MS, WATCHDOG_CLOCK_MHZ).is_ok());
 
 /// Scratch registers that only a power cycle clears. A watchdog reset keeps
-/// them, so they carry the guard state across it (see [`RetainedMark`]).
+/// them, so they tell the next start how this one ended ([`RetainedMark`]).
 const MARK_REGISTERS: [u8; 2] = [pm::DEEP_ANA_REG0, pm::DEEP_ANA_REG1];
+/// `Wd_status`: bit 0 is set by a watchdog reset, cleared by a power cycle or
+/// by writing 1 (TLSR8258 datasheet, timer section).
+const WATCHDOG_STATUS: u32 = mmio::REG_BASE + 0x72;
+const WATCHDOG_RESET: u8 = 1 << 0;
 
 const METER_ADDRESS: u8 = 0;
 pub const CALIBRATION: Calibration = Calibration::common_reference_board();
@@ -43,20 +49,20 @@ pub const CALIBRATION: Calibration = Calibration::common_reference_board();
 /// The metering UART behind [`Link`].
 struct MeterPort {
     uart: Uart,
-    /// Resets since the last clean read.
-    resets: u8,
+    /// Answers lost in a row.
+    lost: u8,
 }
 
-/// Every so many lost frames the UART is set up again from scratch. That takes
-/// milliseconds, so a single lost frame only drains and clears it.
-const FULL_RESET_INTERVAL: u8 = 4;
+/// After so many lost answers in a row the UART is set up again from scratch.
+/// That takes milliseconds and divides, so the main loop does it.
+const LOST_BEFORE_SETUP: u8 = 4;
 const UART_FIFO_BYTES: usize = 8;
 
 impl Port for MeterPort {
     fn read(&mut self) -> Result<Option<u8>, PortError> {
         let byte = self.uart.try_read().map_err(|_| PortError)?;
         if byte.is_some() {
-            self.resets = 0;
+            self.lost = 0;
         }
         Ok(byte)
     }
@@ -77,11 +83,7 @@ impl Port for MeterPort {
                 break;
             }
         }
-        self.resets = self.resets.wrapping_add(1);
-        if self.resets.is_multiple_of(FULL_RESET_INTERVAL) {
-            // Cannot fail: the configuration was accepted once.
-            let _ = self.uart.reset();
-        }
+        self.lost = self.lost.saturating_add(1);
     }
 }
 
@@ -89,7 +91,7 @@ struct Control {
     relay: Pin,
     led: Pin,
     button: Pin,
-    service: ControlService,
+    service: ControlService<PlugStateFlash>,
     clock: TickMillis,
     link: Link,
     port: MeterPort,
@@ -97,8 +99,8 @@ struct Control {
     frame: Option<RawFrame>,
     applied_relay_on: bool,
     applied_led_on: bool,
-    /// Last mark written, once the main loop allows it.
-    mark: Option<RetainedMark>,
+    /// The mark in the scratch registers, read back after it was written.
+    mark: [u8; 2],
 }
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -119,14 +121,15 @@ impl Control {
                 );
             }
             LinkEvent::Implausible(_) => self.service.guard_mut().on_implausible(),
-            // Silence has its own deadline in the guard.
-            LinkEvent::Idle | LinkEvent::Lost => {}
+            LinkEvent::Lost => self.service.guard_mut().on_lost(),
+            LinkEvent::Idle => {}
         }
 
         let Outputs {
             relay_on,
             led_on,
             feed_watchdog,
+            clean,
         } = self
             .service
             .tick(now_ms, board::button_pressed(&self.button));
@@ -135,7 +138,8 @@ impl Control {
             board::set_led(&self.led, led_on);
             self.applied_led_on = led_on;
         }
-        self.update_mark();
+        self.update_mark(clean);
+        self.service.secure(now_ms);
         // Last, after everything above was enforced.
         if feed_watchdog {
             watchdog::feed();
@@ -149,43 +153,71 @@ impl Control {
         }
     }
 
-    fn update_mark(&mut self) {
-        let mark = RetainedMark::of(self.service.guard());
-        if self.mark.is_some_and(|written| written != mark) {
-            write_mark(mark);
-            self.mark = Some(mark);
+    /// A register that does not take the mark could keep an old "clean" one.
+    fn update_mark(&mut self, clean: bool) {
+        let mark = RetainedMark::of(clean);
+        if mark == self.mark {
+            return;
+        }
+        if write_mark(mark) {
+            self.mark = mark;
+        } else {
+            self.service.guard_mut().latch(Fault::Storage);
+            self.apply_relay(false);
         }
     }
 }
 
-fn write_mark(mark: RetainedMark) {
-    for (register, value) in MARK_REGISTERS.into_iter().zip(mark.bytes()) {
-        // A register that cannot be written fails its complement check at the
-        // next watchdog reset, which keeps the relay off.
-        let _ = mmio::analog_write(register, value);
-    }
+/// Whether both registers hold `mark` now.
+fn write_mark(mark: [u8; 2]) -> bool {
+    MARK_REGISTERS
+        .into_iter()
+        .zip(mark)
+        .all(|(register, value)| {
+            mmio::analog_write(register, value).is_ok() && mmio::analog_read(register) == Ok(value)
+        })
 }
 
-/// Why the chip started. Call it before [`init`].
-pub fn startup_cause() -> StartupCause {
-    let mut bytes = [0u8; 2];
-    for (byte, register) in bytes.iter_mut().zip(MARK_REGISTERS) {
-        // An unreadable register must not look like a power cycle.
-        *byte = mmio::analog_read(register).unwrap_or(0xFF);
-    }
-    RetainedMark::startup_cause(bytes)
+/// Why the chip started. The answer is used up: the mark then says that a
+/// reset must not close the relay, until the interrupt knows better.
+///
+/// `None` if the scratch registers cannot be written.
+pub fn startup_cause() -> Option<StartupCause> {
+    // SAFETY: a documented status register without side effects on reads. The
+    // write clears only the flag just read.
+    let watchdog = unsafe {
+        let flag = mmio::r8(WATCHDOG_STATUS) & WATCHDOG_RESET;
+        mmio::w8(WATCHDOG_STATUS, flag);
+        flag != 0
+    };
+    // An unreadable register must not look like a power cycle.
+    let mark = MARK_REGISTERS.map(|register| mmio::analog_read(register).unwrap_or(0xFF));
+    write_mark(RetainedMark::OTHER).then(|| RetainedMark::startup_cause(watchdog, mark))
 }
 
 /// Take over the pins and the metering UART and start the interrupt.
 ///
 /// The radio driver must exist already: its constructor masks all interrupts.
-/// The relay is open and stays open until the application restores its state.
-pub fn init(relay: Pin, led: Pin, button: Pin, uart: Uart) {
+/// The relay is open and closes only on the meter's readings.
+///
+/// Out of line, so its temporaries are gone before the application is built.
+#[inline(never)]
+pub fn init(
+    relay: Pin,
+    led: Pin,
+    button: Pin,
+    uart: Uart,
+    flash: PlugStateFlash,
+    cause: StartupCause,
+) {
     timer::start_timer1();
     let Some(clock) = TickMillis::new(timer::TICKS_PER_MS, timer::now_ticks1()) else {
         enter_fault()
     };
     let Ok(link) = Link::new(METER_ADDRESS, CALIBRATION, 0) else {
+        enter_fault()
+    };
+    let Ok(service) = ControlService::start(product::PROTECTION_CONFIG, flash, cause, 0) else {
         enter_fault()
     };
     board::set_relay(&relay, false);
@@ -194,14 +226,14 @@ pub fn init(relay: Pin, led: Pin, button: Pin, uart: Uart) {
         relay,
         led,
         button,
-        service: ControlService::new(product::PROTECTION_CONFIG, 0),
+        service,
         clock,
         link,
-        port: MeterPort { uart, resets: 0 },
+        port: MeterPort { uart, lost: 0 },
         frame: None,
         applied_relay_on: false,
         applied_led_on: false,
-        mark: None,
+        mark: RetainedMark::OTHER,
     };
     // SAFETY: `init` runs once, and the interrupt ignores the state until
     // `INITIALIZED` is published.
@@ -222,18 +254,6 @@ pub fn init(relay: Pin, led: Pin, button: Pin, uart: Uart) {
     let _ = watchdog::set_interval_ms(WATCHDOG_PERIOD_MS, WATCHDOG_CLOCK_MHZ);
     watchdog::feed();
     watchdog::start();
-}
-
-/// The start is stored: from now on the scratch registers describe this life.
-///
-/// Until then they keep what the last life left, so a reset during startup
-/// loses nothing.
-pub fn start_marking() {
-    with_state(|control, _| {
-        let mark = RetainedMark::of(control.service.guard());
-        write_mark(mark);
-        control.mark = Some(mark);
-    });
 }
 
 /// Service Timer1 from the shared interrupt vector.
@@ -270,21 +290,36 @@ fn with_state<R>(f: impl FnOnce(&mut Control, u32) -> R) -> R {
     })
 }
 
-/// The newest meter frame since the last call.
-pub fn take_frame() -> Option<RawFrame> {
-    with_state(|control, _| control.frame.take())
+/// The newest meter frame since the last call, with the running total of
+/// energy steps. Also sets the UART up again if the meter stopped answering.
+pub fn take_frame() -> Option<(RawFrame, u32)> {
+    with_state(|control, _| {
+        if control.port.lost >= LOST_BEFORE_SETUP {
+            control.port.lost = 0;
+            // Cannot fail: the configuration was accepted once.
+            let _ = control.port.uart.reset();
+        }
+        let frame = control.frame.take()?;
+        Some((frame, control.link.energy_counts()))
+    })
 }
 
 pub struct TlsrLocalControl;
 
 impl LocalControl for TlsrLocalControl {
-    fn with_control<R>(&mut self, f: impl FnOnce(&mut ControlService, u32) -> R) -> R {
+    type Flash = PlugStateFlash;
+
+    fn with_control<R>(
+        &mut self,
+        f: impl FnOnce(&mut ControlService<PlugStateFlash>, u32) -> R,
+    ) -> R {
         with_state(|control, now_ms| {
             let result = f(&mut control.service, now_ms);
             // Opening never waits for the next interrupt.
             if !control.service.guard().relay_on() {
                 control.apply_relay(false);
             }
+            control.service.secure(now_ms);
             result
         })
     }

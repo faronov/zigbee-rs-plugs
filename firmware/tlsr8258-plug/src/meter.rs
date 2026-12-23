@@ -50,9 +50,8 @@ impl MeterService for Bl0942Meter {
     }
 
     fn take_sample(&mut self) -> Option<ElectricalSample> {
-        let frame = local_control::take_frame()?;
-        // The chip's counter wraps; only the tracker's total is monotonic.
-        self.energy.observe(frame.energy_counter);
+        let (frame, energy_counts) = local_control::take_frame()?;
+        self.energy.observe(energy_counts);
         let measurement = Measurement::from_raw(frame, CALIBRATION);
         Some(ElectricalSample {
             voltage_mv: measurement.voltage_mv,

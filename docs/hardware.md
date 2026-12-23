@@ -157,7 +157,7 @@ Relevant stock regions and replacement consequences:
 | `0x40000..0x74000` | erased OTA staging bank | Partly consumed by the Rust image and by child/app journals; not an available OTA slot |
 | `0x6C000..0x70000` | within the stock staging area | reserved for two Rust journals |
 | `0x70000..0x72000` | within the stock staging area | Rust child-table journal |
-| `0x72000..0x74000` | within the stock staging area | Rust application-state journal |
+| `0x72000..0x74000` | within the stock staging area | Rust plug state |
 | `0x74000..0x76000` | metering calibration/protection configuration | Rust security journal; first Rust commissioning starts a new journal |
 | `0x76000..0x77000` | factory EUI-64 sector | Preserved and used unchanged |
 | `0x77000..0x78000` | factory calibration reservation, erased on the inspected unit | Preserved |
@@ -193,7 +193,7 @@ Every product uses:
 | `0x6C000..0x6E000` | reserved for the APS-table journal |
 | `0x6E000..0x70000` | reserved for the Green Power Proxy Table |
 | `0x70000..0x72000` | child-table journal |
-| `0x72000..0x74000` | application-state journal |
+| `0x72000..0x74000` | plug state |
 | `0x74000..0x76000` | security/counter journal |
 
 On 512 KiB products, factory/read-only data is

@@ -17,7 +17,6 @@ fn main() {
     let reading = Measurement::from_raw(raw, calibration);
     let mut energy =
         EnergyTracker::new(calibration.energy_counts_per_kwh()).expect("reference is non-zero");
-    energy.observe(0);
     energy.observe(raw.energy_counter);
     let sample = ElectricalSample {
         voltage_mv: reading.voltage_mv,

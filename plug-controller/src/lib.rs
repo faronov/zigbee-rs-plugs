@@ -1,5 +1,5 @@
 //! Host-testable local behavior of a smart plug: button, LED, relay
-//! protection and watchdog policy.
+//! protection, stored state and watchdog policy.
 //!
 //! [`ControlService`] combines them. A platform runs it from its control
 //! interrupt and lets the main loop use it with that interrupt masked; it owns
@@ -11,10 +11,15 @@ pub mod button;
 pub mod indicator;
 pub mod liveness;
 pub mod service;
+pub mod state_log;
 
 pub use button::{
     ButtonAction, ButtonDebouncer, ButtonEdge, ButtonGesture, ButtonGestureEvent, button_action,
 };
 pub use indicator::{NetworkStatus, status_led_on};
 pub use liveness::{MAX_SILENCE_RELAY_CLOSED_MS, MAX_SILENCE_RELAY_OPEN_MS, MainLoopHeartbeat};
-pub use service::{BUTTON_DEBOUNCE_MS, ControlService, FACTORY_RESET_HOLD_MS, Outputs};
+pub use service::{
+    BUTTON_DEBOUNCE_MS, ControlService, ENERGY_INTERVAL_MS, FACTORY_RESET_HOLD_MS,
+    HEALTHY_RUNNING_MS, MAX_WATCHDOG_RESETS, MainLoopState, ORDINARY_INTERVAL_MS, Outputs,
+};
+pub use state_log::{PlugState, StartUp, StateLog, StorageError, StoredRelay};

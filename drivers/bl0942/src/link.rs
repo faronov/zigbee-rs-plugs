@@ -73,6 +73,11 @@ impl Link {
         })
     }
 
+    /// See [`Plausibility::counts`].
+    pub const fn energy_counts(&self) -> u32 {
+        self.plausibility.counts()
+    }
+
     pub fn poll(&mut self, now_ms: u32, port: &mut impl Port) -> LinkEvent {
         let since_request = now_ms.wrapping_sub(self.requested_at_ms);
         if !self.waiting {
@@ -83,6 +88,11 @@ impl Link {
             return self.request(port);
         }
 
+        // Before the bytes: a frame that is complete but late says nothing
+        // about now.
+        if since_request >= RESPONSE_DEADLINE_MS {
+            return self.lose(port);
+        }
         // Bounded: a FIFO holds eight bytes, a frame 23.
         for _ in 0..crate::FRAME_LEN {
             match port.read() {
@@ -95,9 +105,6 @@ impl Link {
                 Ok(None) => break,
                 Err(PortError) => return self.lose(port),
             }
-        }
-        if since_request >= RESPONSE_DEADLINE_MS {
-            return self.lose(port);
         }
         LinkEvent::Idle
     }
@@ -180,6 +187,23 @@ mod tests {
 
     fn link() -> Link {
         Link::new(0, Calibration::common_reference_board(), 0).unwrap()
+    }
+
+    #[test]
+    fn a_frame_completed_after_its_deadline_is_dropped() {
+        let mut link = link();
+        let mut port = FakePort::default();
+        let bytes = encode(0, idle_frame());
+        assert_eq!(link.poll(0, &mut port), LinkEvent::Idle);
+        port.rx.extend(&bytes[..18]);
+        assert_eq!(link.poll(50, &mut port), LinkEvent::Idle);
+        // The interrupt comes late and finds the rest in the FIFO.
+        port.rx.extend(&bytes[18..]);
+        assert_eq!(
+            link.poll(RESPONSE_DEADLINE_MS + 20, &mut port),
+            LinkEvent::Lost
+        );
+        assert!(port.rx.is_empty());
     }
 
     fn idle_frame() -> RawFrame {

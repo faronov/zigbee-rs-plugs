@@ -19,6 +19,7 @@ green-power = [
 ]
 
 [dependencies]
+embedded-storage.workspace = true
 router-app.workspace = true
 zigbee-mac.workspace = true
 zigbee-plug-controller.workspace = true

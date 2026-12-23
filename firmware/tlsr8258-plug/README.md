@@ -21,8 +21,8 @@ selected product identity/layout/storage/limits
 
 `src/local_control.rs` is the 10 ms control interrupt. It drives the hardware
 around the shared `zigbee_plug_controller::ControlService`: meter link,
-protection, relay, button, LED and watchdog. `PlugRouterApp` owns checkpoint,
-reset, clusters, and the finite network-step lifecycle. `src/app.rs` is the
+protection, relay, button, LED and watchdog. `PlugRouterApp` owns
+clusters, resets, and the finite network-step lifecycle. `src/app.rs` is the
 one composition root. All products use
 `router_app::ParentRouterApp`, the typed `zigbee_runtime::role::Router`, and a
 durable child-table journal.
@@ -35,7 +35,7 @@ explicitly enable parent capability.
 ## Required core revision and toolchain
 
 The manifests fetch the core crates from immutable `zigbee-rs` revision
-[`d53beb52b19ced351c056550085fbddbde1485ea`](https://github.com/faronov/zigbee-rs/tree/d53beb52b19ced351c056550085fbddbde1485ea);
+[`51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25`](https://github.com/faronov/zigbee-rs/tree/51931cc3aed0bf7dce7ee9199d04f0ba2c0e3d25);
 no adjacent checkout is required.
 
 Firmware builds require the modern-tc32
@@ -108,7 +108,7 @@ The products reserve:
 | `0x6C000..0x6E000` | reserved: APS bindings, groups, application link keys |
 | `0x6E000..0x70000` | reserved: Green Power Proxy Table |
 | `0x70000..0x72000` | durable child-table journal |
-| `0x72000..0x74000` | application-state log: relay, latched fault, energy |
+| `0x72000..0x74000` | plug state: relay, fault, start-up setting, energy |
 | `0x74000..0x76000` | credentials and crash-safe frame-counter bounds |
 
 The binary must end **strictly before** `0x6C000` (442,368 bytes). The linker
@@ -127,14 +127,14 @@ replace the stock bootloader.
 
 ## Current measured builds
 
-Local measurements of 2026-12-23 with zigbee-rs core `d53beb5`,
+Local measurements of 2026-12-23 with zigbee-rs core `51931cc`,
 `tc32-1.98.1-20261003-31a272` and LLVM tail merging. Every entry passed all
 gates. They are build evidence, not release identifiers or hardware proof.
 
 | Product | Image | Headroom to `0x6C000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
 |---|---:|---:|---:|---:|---:|
-| `tz3000-w0qqde0g` | 306,064 B | 136,304 B | 3,268 B | 38,484 B | **1,388 B** |
-| `tz3000-gjnozsaz-1m` | 306,064 B | 136,304 B | 3,268 B | 38,484 B | **1,388 B** |
+| `tz3000-w0qqde0g` | 306,616 B | 135,752 B | 3,268 B | 38,500 B | **1,372 B** |
+| `tz3000-gjnozsaz-1m` | 306,616 B | 135,752 B | 3,268 B | 38,500 B | **1,372 B** |
 
 Static RAM counts from `0x840000` and includes the RAM code, the 2,304 B
 instruction cache, all long-lived objects and the radio DMA buffers. Above it
@@ -190,19 +190,19 @@ is solid while a fault is latched or the meter does not answer.
 The shared app handles a four-second local reset before any already-due retry:
 
 1. the interrupt opens the relay and refuses every On until the reset is done;
-2. checkpoint relay Off, a latched fault and the energy in application NV;
+2. store relay Off, a latched fault, the default start-up setting and the energy;
 3. write credential-free security state while preserving global/TCLK counter
    upper bounds;
 4. write an empty durable child table;
 5. schedule immediate recommissioning;
 6. begin steering on the next application step.
 
-An application checkpoint error stops before security reset, child clear, or
+If that store fails, the plug stops before security reset, child clear, or
 steering. Any later persistence/network error enters the firmware fault path:
 relay Off, fault LED On, and no further application progress.
 
-[docs/safety.md](../../docs/safety.md#what-a-restart-does) describes when the
-relay returns to its previous state after a restart.
+[docs/safety.md](../../docs/safety.md#fail-safe-relay-behavior) lists what the relay
+does in every situation, also after a restart.
 
 Do not raw-erase `0x74000..0x76000` during factory reset. After a stock-to-Rust
 migration, remove the coordinator's old entry before first Rust commissioning
@@ -226,8 +226,8 @@ The linked-image gate proves that every product image contains:
 `scripts/tlsr8258-firmware.sh` also fails the build if the SRAM-resident flash
 routines call into flash, if less than 4 KiB separates static RAM from the
 stack guard, or if a statically analyzed call chain outgrows its budget. The
-worst chain is 13,928 B of the 20,480 B stack, and 516 B of the 1 KiB interrupt
-stack. This is a static bound; no
+worst chain is 13,768 B of the 20,480 B stack, and 532 B of the 1 KiB interrupt
+stack, including the flash voltage guard. This is a static bound; no
 stack-paint measurement exists.
 
 It proves that the image omits:
@@ -253,12 +253,15 @@ These are still open hardware gates for both products:
 5. capture commissioning, parent/child service, ZDO interview, commands, and
    reporting;
 6. prove the watchdog: a stopped main loop and a stopped control interrupt must
-   both end in a restart, and the scratch registers must survive it;
+   both end in a restart, the scratch registers must survive it, and `0x72` bit 0
+   must tell it from a power cycle;
 7. measure the control interrupt's run time and the radio's ACK turnaround with
    it. The peers' tolerance is about 30 us; an ACK that a tick delays further
-   is lost and the frame is sent again. Paint both stacks;
-8. power-cycle through application, child, and security journal writes and
-   rollover without counter reuse;
+   is lost and the frame is sent again. Measure it also while it stores an
+   inhibit. Paint both stacks;
+8. power-cycle through plug-state, child, and security journal writes and
+   rollover without counter reuse, and compare every start with the table in
+   docs/safety.md;
 9. test fault/reset/brownout behavior without a mains load first;
 10. keep OTA disabled until each product has verified image identity, staging,
    verification, activation, rollback, and persistence-retention policy.
