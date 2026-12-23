@@ -19,28 +19,21 @@ name = "tlsr8258-plug"
 path = "src/main.rs"
 
 [features]
-# Exactly one of these six must be enabled — see `src/main.rs`'s
-# `compile_error!` guard. There is deliberately no `default` feature: an
-# unconfigured build must fail loudly, not silently pick a product.
+# Exactly one of these must be enabled, see `src/main.rs`. There is
+# deliberately no `default` feature: an unconfigured build must fail loudly,
+# not silently pick a product. Disabled products have no feature here; their
+# own crates name the reason.
 default = []
 
-tz3000-gjnozsaz-1m = ["dep:tz3000-gjnozsaz-1m", "meter-bl0942"]
-tz3000-gjnozsaz-512k = ["dep:tz3000-gjnozsaz-512k", "meter-bl0942"]
-tz3000-w0qqde0g = ["dep:tz3000-w0qqde0g", "meter-bl0942"]
-tz3000-zloso4jk = ["dep:tz3000-zloso4jk", "meter-bl0942"]
-legacy-bl0937-pd6 = ["dep:legacy-bl0937-pd6", "meter-bl0937"]
-zbeacon-ts011f-512k = ["dep:zbeacon-ts011f-512k", "meter-bl0937"]
-
-# Metering driver of the selected product; never select these directly.
-meter-bl0942 = ["dep:bl0942"]
-meter-bl0937 = ["dep:bl0937"]
+tz3000-gjnozsaz-1m = ["dep:tz3000-gjnozsaz-1m"]
+tz3000-w0qqde0g = ["dep:tz3000-w0qqde0g"]
 
 [dependencies]
 # Protocol stack (shared, generic — no product/board knowledge). This
 # crate is excluded from the root workspace (see its own `[package]`
 # comment above), so it cannot use `workspace = true` field inheritance.
 # Every stack/HAL dependency is pinned to the reviewed core migration commit.
-zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "e44b931d4fe9c3457bf9e17674ed7806c415fc66" }
+zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea" }
 # `default-features = false` on both `zigbee-zcl` and `zigbee-runtime`
 # drops the upstream `float32`/`float64` ZCL codec (unused by any smart-plug
 # cluster — all electrical/metering attributes are integer-scaled) and
@@ -48,17 +41,17 @@ zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "e44b93
 # `examples/telink-tlsr8258-router` wiring. `constrained-memory` is
 # deliberately NOT enabled: this is a mains-powered parent router, and no
 # child/route/neighbour table may be shrunk to save flash.
-zigbee-zcl = { git = "https://github.com/faronov/zigbee-rs.git", rev = "e44b931d4fe9c3457bf9e17674ed7806c415fc66", default-features = false, features = ["constrained-memory"] }
+zigbee-zcl = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea", default-features = false, features = ["constrained-memory"] }
 # Local endpoint tables only: the plug's endpoint 1 and the Green Power
 # endpoint 242. No routing capacity.
-zigbee-zdo = { git = "https://github.com/faronov/zigbee-rs.git", rev = "e44b931d4fe9c3457bf9e17674ed7806c415fc66", features = ["compact-single-endpoint"] }
-zigbee-mac = { git = "https://github.com/faronov/zigbee-rs.git", rev = "e44b931d4fe9c3457bf9e17674ed7806c415fc66", features = ["tlsr8258", "hardware-aes"] }
-zigbee-runtime = { git = "https://github.com/faronov/zigbee-rs.git", rev = "e44b931d4fe9c3457bf9e17674ed7806c415fc66", default-features = false, features = ["router"] }
-router-app = { git = "https://github.com/faronov/zigbee-rs.git", rev = "e44b931d4fe9c3457bf9e17674ed7806c415fc66", features = ["router"] }
+zigbee-zdo = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea", features = ["compact-single-endpoint"] }
+zigbee-mac = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea", features = ["tlsr8258", "hardware-aes"] }
+zigbee-runtime = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea", default-features = false, features = ["router"] }
+router-app = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea", features = ["router"] }
 
 # Platform.
-tlsr8258-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "e44b931d4fe9c3457bf9e17674ed7806c415fc66" }
-tlsr8258-rt = { git = "https://github.com/faronov/zigbee-rs.git", rev = "e44b931d4fe9c3457bf9e17674ed7806c415fc66" }
+tlsr8258-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea" }
+tlsr8258-rt = { git = "https://github.com/faronov/zigbee-rs.git", rev = "d53beb52b19ced351c056550085fbddbde1485ea" }
 
 # Application/profile (shared, generic — no product/board knowledge).
 zigbee-plug-core = { path = "../../plug-core" }
@@ -70,15 +63,10 @@ plug-router-app = { path = "../../apps/plug-router", features = ["router"] }
 # Products: own identity, flash layout, protection limits and the board they
 # run on; firmware never infers these by runtime fingerprint.
 tz3000-gjnozsaz-1m = { path = "../../products/tz3000-gjnozsaz-1m", optional = true }
-tz3000-gjnozsaz-512k = { path = "../../products/tz3000-gjnozsaz-512k", optional = true }
 tz3000-w0qqde0g = { path = "../../products/tz3000-w0qqde0g", optional = true }
-tz3000-zloso4jk = { path = "../../products/tz3000-zloso4jk", optional = true }
-legacy-bl0937-pd6 = { path = "../../products/legacy-bl0937-pd6", optional = true }
-zbeacon-ts011f-512k = { path = "../../products/zbeacon-ts011f-512k", optional = true }
 
-# Metering drivers: exactly one family is pulled in by the selected feature.
-bl0942 = { path = "../../drivers/bl0942", optional = true }
-bl0937 = { path = "../../drivers/bl0937", optional = true }
+# Metering driver of both boards.
+bl0942 = { path = "../../drivers/bl0942" }
 
 [lints.rust]
 # `no_std`/`no_main` entry (`_rust_entry`), the combined IRQ vector, and the

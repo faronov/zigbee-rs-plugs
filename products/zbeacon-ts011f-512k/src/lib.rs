@@ -59,8 +59,6 @@ pub const PROTECTION_CONFIG: ProtectionConfig = ProtectionConfig {
     // Thresholds are stock-derived; timing remains the conservative Rust
     // policy until the stock debounce interval is recovered.
     trip_delay_ms: 5_000,
-    auto_restart_voltage: false,
-    restart_delay_ms: 30_000,
 };
 
 pub const PRODUCT: ProductProfile = ProductProfile {
@@ -70,6 +68,9 @@ pub const PRODUCT: ProductProfile = ProductProfile {
     flash: TLSR8258_512K_LAYOUT,
     stock_ota: None,
     evidence: Evidence::PinMapOnly,
+    disabled: Some(
+        "the BL0937 pulse capture loses edges, and the security journal at 0x74000 would overwrite the stock calibration at 0x74208",
+    ),
 };
 
 const _: () = assert!(PRODUCT.validate().is_ok());
@@ -107,7 +108,5 @@ mod tests {
         assert_eq!(PROTECTION_CONFIG.max_voltage_mv, 270_000);
         assert_eq!(PROTECTION_CONFIG.max_current_ma, 16_000);
         assert_eq!(PROTECTION_CONFIG.max_power_mw, 0);
-        let auto_restart_voltage = PROTECTION_CONFIG.auto_restart_voltage;
-        assert!(!auto_restart_voltage);
     }
 }

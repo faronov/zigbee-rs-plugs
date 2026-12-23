@@ -622,7 +622,13 @@ mod tests {
     }
 
     fn record(sequence: u32) -> [u8; PlugStateRecord::LEN] {
-        PlugStateRecord::new(sequence, sequence & 1 != 0, u64::from(sequence) * 1_000).encode()
+        PlugStateRecord {
+            sequence,
+            relay_on: sequence & 1 != 0,
+            safety: Default::default(),
+            energy_uwh: u64::from(sequence) * 1_000,
+        }
+        .encode()
     }
 
     fn read_sequence(mut flash: MockFlash) -> Option<u32> {

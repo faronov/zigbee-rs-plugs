@@ -32,7 +32,7 @@ TLSR8258 products reserve:
 
 - `0x6C000..0x70000` for the APS-table and Green Power journals (not used yet);
 - `0x70000..0x72000` for the child-table journal;
-- `0x72000..0x74000` for application state;
+- `0x72000..0x74000` for application state, including a latched fault;
 - `0x74000..0x76000` for credentials and frame-counter bounds.
 
 On 1 MiB parts, `0xD8000..0x100000` holds the stock pin configuration, factory
@@ -68,51 +68,107 @@ the security journal intact across ordinary factory reset.
 
 ## Fail-safe relay behavior
 
-The board code writes the relay inactive before enabling its output driver. On
-TLSR8258 this is the first thing the firmware does.
-The shared application reconciles every local/network On request through the
-protection latch. Protection trips and reset handling use a synchronous
-platform operation that physically opens the relay before flash or network
-state changes continue. Firmware panic/fault paths perform the same direct
-relay-off write and show the fault LED.
+Opening the relay is the first thing the firmware does, before any clock is
+set up. From then on one object decides about the relay:
+`zigbee_plug_core::SafetyGuard`. It runs in a 10 ms interrupt together with the
+meter link, the button, the LED and the watchdog. Zigbee scans and joins block
+the main loop for tens of seconds; they do not delay any of this.
 
-Metering is also fail-closed. The relay remains physically Off until the first
-decoded sample is inside the configured protection limits. The default health
-policy latches a fault after 10 seconds without the first sample, after 10
-seconds without a subsequent sample, or immediately on capture overflow/UART
-interface reset. Timer1/SysTick enforces the two time deadlines in interrupt
-context, so a scan, association, or rejoin await cannot postpone physical
-relay-off. Its inhibit is sticky until the application has consumed the fault
-or completed the durable reset transaction. Clearing the latch starts a new
-first-sample interlock; it does not energize the relay by itself.
+**The relay closes** only when three readings in a row, none older than three
+seconds, are inside the limits. This holds for a network command, for the
+button, and for the state restored after a restart. An On is refused while a
+limit is exceeded. An On that waits longer than 10 s for the meter is dropped;
+a restore waits up to 10 minutes, so a grid that returns weak does not leave a
+freezer off for good.
 
-The control interrupt enables itself. Until 2026-12-23 it depended on the radio
-driver to enable interrupts, which happens only after joining, so a plug
-searching for its first network had no working button and no interrupt-driven
-meter deadline.
+**The relay opens and stays open** on:
 
-On TLSR8258 a hardware watchdog (4 s) covers both ways the software can stop:
+| Fault | When |
+|---|---|
+| over-current, over-power, over-voltage, under-voltage | 5 s after the first reading outside the limits; two good readings in a row end the count |
+| meter silent | 10 s without a plausible reading |
+| meter implausible | three contradictory readings in a row |
 
-- the control interrupt stops: nothing feeds the watchdog, the chip resets,
-  and the relay loses its drive;
-- the main loop stops: the interrupt's meter deadline opens the relay after at
-  most 10 s, and after 180 s without a completed metering and protection pass
-  the interrupt stops feeding, so the plug restarts.
+A reading is implausible if its power exceeds voltage times current, if the
+chip reports power and "no load" together, if the mains frequency is outside
+45 to 65 Hz, if the energy counter stands still under load, or if eight frames
+are identical in every register. A steady load and no load at all stay valid
+for any length of time: the voltage register resolves 63 uV and always moves
+on a live supply. That last assumption needs confirmation on hardware.
 
-A terminal fault (panic, storage or stack failure) stops the watchdog on
-purpose and keeps the relay off until the next power cycle. A restart would
-restore the previous relay state, and a persistent fault would switch the load
-on and off forever.
+**A latched fault survives everything** except a short press: power cycles,
+watchdog resets, a factory reset, and leaving the network. The press only
+clears it; switching on takes another press or command.
 
-These are source, host-test, and build properties. They do not replace HIL:
+With the relay open, nothing latches. An over-voltage at night does not leave a
+plug dead that was off anyway.
+
+## What a restart does
+
+The relay returns to its previous state, except that it stays off and shows a
+fault when:
+
+- a fault was latched;
+- a limit other than under-voltage was exceeded when power was lost, or within
+  the minute before. Under-voltage is left out because every power cut looks
+  like one while the supply runs down;
+- the watchdog reset the plug for the third time without an hour of normal
+  running in between. A power cycle neither counts nor resets that count;
+- the stored state exists but cannot be read.
+
+Relay state and safety state share one checksummed record. A change is written
+at the start of the next main-loop pass, before the network step that may
+block. Every start is written before the network is touched.
+
+A watchdog reset can come before the main loop had a chance to write. The
+interrupt therefore keeps the guard state in two scratch registers that only a
+power cycle clears, and the next start reads them.
+
+One gap remains: if a limit is first exceeded while a network step blocks the
+main loop, **and** the power fails before that step ends, nothing has been
+stored. The plug then restores the relay after three good readings, and trips
+again after 5 s if the overload is still there.
+
+## Watchdog
+
+Only the interrupt feeds the hardware watchdog (4 s), and only after it
+enforced the protection:
+
+- the interrupt stops: nothing feeds the watchdog, the chip resets, and the
+  relay loses its drive;
+- the main loop stops: protection, button and LED keep working, but the plug no
+  longer obeys the network. After 120 s with the relay closed, or 180 s with it
+  open, the interrupt stops feeding. A single join attempt can take more than a
+  minute.
+
+A meter that never answers does not cause resets. The relay stays open, the
+fault LED is on, and the plug keeps routing.
+
+A terminal error (panic, storage or stack failure) stops the watchdog on
+purpose and keeps the relay off until the next power cycle. Its cause would
+still be there after a restart.
+
+## Identity
+
+The plug uses only the factory EUI-64, read twice with the same result. If
+that fails it stops with the relay off and leaves the network state alone.
+Falling back to another address would make the plug discard its network.
+
+## Not proven
+
+These are source, host-test, and build properties. They do not replace tests on
+hardware:
 
 - inspect the actual output during power-up, reset, brownout, watchdog/panic,
   flash failure, radio failure, and repeated reboot;
+- confirm that the scratch registers survive a watchdog reset and are zero
+  after a power cycle;
 - first test without a connected mains load;
 - verify local control during scan, association, retry, rejoin, and joined
   operation;
-- unplug or stall the meter interface and prove the relay opens before the
-  configured health deadline and stays latched Off;
+- unplug or stall the meter interface and prove that the relay opens;
+- log an hour of frames at zero load and at a steady load, and confirm that no
+  frame is judged implausible;
 - measure relay timing and current/voltage protection against calibrated
   equipment before attaching a real load.
 
@@ -125,21 +181,17 @@ the behaviour is not hardware access. Nothing here is proven on hardware.
 | Requirement | State | Detail |
 |---|---|---|
 | Relay off first at boot | present | first action, before clocks and radio |
-| Restore only after a plausible meter reading | present | off until the first sample inside the limits |
+| Restore only after a plausible meter reading | present | three in a row; never after a fault, see above |
 | Restore only after a valid pin configuration | not applicable | pins are fixed per product; needed before any wireless installation |
-| Over-current at 16 A or less, latched, no retry | present | asserted at compile time for every product; 5 s delay; needs a button press |
-| Relay off when the meter is silent | present | 10 s; at once on a UART reset or capture overflow |
+| Over-current at 16 A or less, latched, no retry | present | asserted at compile time for every product; survives a power cycle |
+| Relay off when the meter is silent or contradicts itself | present | 10 s, or three readings |
 | Relay off on a fatal error | present | stays off until the next power cycle |
 | Watchdog fed only after metering and protection | present | see above |
-| Voltage limits | different | fixed at 180 V and 250 V; stock uses 85 V and 260 or 265 V |
+| Voltage limits | different | fixed at 180 V and 260 V; stock uses 85 V and 260 or 265 V |
 | Limits adjustable within safe bounds | missing | no attribute or stored setting |
-| Button works without a network | different | yes on a commissioned plug; on a factory-new plug a short press starts pairing instead of switching |
-| Protection during network operations | gap | samples are only evaluated between network steps; during a long scan or rejoin the only protection is that the relay opens after 10 s |
+| Button works without a network | present | paired or not; holding it for 4 s starts pairing |
+| Protection during network operations | present | runs in the interrupt |
 | No over-temperature claim | present | no sensor is known on these boards |
-
-The EN 50160 supply range reaches 253 V, so the 250 V limit can trip on a
-healthy network and then needs a button press. This needs a decision before
-real use.
 
 GitHub Actions may upload short-lived experimental ELF/BIN/HEX and size
 artifacts. No release or OTA image is hardware-qualified or published as a

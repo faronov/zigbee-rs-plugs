@@ -17,6 +17,9 @@ pub const PRODUCT: ProductProfile = ProductProfile {
         image_type: 0x0002,
     }),
     evidence: Evidence::Experimental,
+    disabled: Some(
+        "CoolKit unit with a TLSR8656: running this image on that chip is unproven, and the 1 MiB image would brick it",
+    ),
 };
 
 const _: () = assert!(PRODUCT.validate().is_ok());

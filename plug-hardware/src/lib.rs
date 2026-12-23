@@ -182,6 +182,8 @@ pub struct ProductProfile {
     pub flash: FlashLayout,
     pub stock_ota: Option<StockOtaFingerprint>,
     pub evidence: Evidence,
+    /// Why no image may be built for this product, if so.
+    pub disabled: Option<&'static str>,
 }
 
 impl ProductProfile {

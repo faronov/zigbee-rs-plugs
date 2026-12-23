@@ -22,6 +22,9 @@ pub const PRODUCT: ProductProfile = ProductProfile {
     flash: TLSR8258_1M_LAYOUT,
     stock_ota: None,
     evidence: Evidence::PinMapOnly,
+    disabled: Some(
+        "the BL0937 pulse capture loses edges, and the energy constant is about 555 times too small",
+    ),
 };
 
 const _: () = assert!(PRODUCT.validate().is_ok());

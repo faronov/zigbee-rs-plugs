@@ -1,6 +1,6 @@
 //! Development-only EFR32MG21 smart-plug proof product.
 //!
-//! The shared `ZigbeePlug`, `PlugController`, and `plug-router-app` behavior
+//! The shared `ZigbeePlug`, `ControlService`, and `plug-router-app` behavior
 //! are unchanged. This product selects a conformant receiver-on End Device role,
 //! advertises no Router capability and allocates no child journal.
 //!

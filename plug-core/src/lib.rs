@@ -2,6 +2,13 @@
 
 #![no_std]
 
+mod guard;
+
+pub use guard::{
+    CLOSE_WAIT_MS, Fault, METER_SILENCE_MS, RESTORE_WAIT_MS, Reading, RetainedMark, SAFE_READINGS,
+    SafetyGuard, StartupCause, UnknownFault,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ElectricalSample {
     pub voltage_mv: u32,
@@ -25,35 +32,14 @@ pub enum StartupBehavior {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LedMode {
-    Off,
-    On,
-    FollowRelay,
-}
-
-impl LedMode {
-    pub const fn led_on(self, relay_on: bool) -> bool {
-        match self {
-            Self::Off => false,
-            Self::On => true,
-            Self::FollowRelay => relay_on,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlugSettings {
     pub startup_behavior: StartupBehavior,
-    pub led_mode: LedMode,
-    pub button_locked: bool,
 }
 
 impl Default for PlugSettings {
     fn default() -> Self {
         Self {
             startup_behavior: StartupBehavior::Previous,
-            led_mode: LedMode::FollowRelay,
-            button_locked: false,
         }
     }
 }
@@ -69,20 +55,6 @@ impl PlugSettings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TripReason {
-    UnderVoltage,
-    OverVoltage,
-    OverCurrent,
-    OverPower,
-}
-
-impl TripReason {
-    const fn is_voltage(self) -> bool {
-        matches!(self, Self::UnderVoltage | Self::OverVoltage)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtectionConfig {
     /// Zero disables the lower-voltage threshold.
     pub min_voltage_mv: u32,
@@ -92,9 +64,8 @@ pub struct ProtectionConfig {
     pub max_current_ma: u32,
     /// Zero disables power protection.
     pub max_power_mw: u32,
+    /// Time a limit may stay exceeded before the relay opens.
     pub trip_delay_ms: u32,
-    pub auto_restart_voltage: bool,
-    pub restart_delay_ms: u32,
 }
 
 /// Rated current of a CEE 7 plug and socket. No product may trip later.
@@ -103,12 +74,11 @@ pub const RATED_CURRENT_MA: u32 = 16_000;
 impl ProtectionConfig {
     pub const DEFAULT: Self = Self {
         min_voltage_mv: 180_000,
-        max_voltage_mv: 250_000,
+        // Above the 253 V an EN 50160 supply may reach.
+        max_voltage_mv: 260_000,
         max_current_ma: RATED_CURRENT_MA,
         max_power_mw: 3_680_000,
         trip_delay_ms: 5_000,
-        auto_restart_voltage: false,
-        restart_delay_ms: 30_000,
     };
 
     /// Whether over-current protection is enabled at or below the plug's
@@ -116,127 +86,29 @@ impl ProtectionConfig {
     pub const fn is_within_rating(&self) -> bool {
         self.max_current_ma != 0 && self.max_current_ma <= RATED_CURRENT_MA
     }
+
+    /// The limit `reading` exceeds, if any.
+    pub const fn violation(&self, reading: Reading) -> Option<Fault> {
+        if self.min_voltage_mv != 0 && reading.voltage_mv < self.min_voltage_mv {
+            return Some(Fault::UnderVoltage);
+        }
+        if self.max_voltage_mv != 0 && reading.voltage_mv > self.max_voltage_mv {
+            return Some(Fault::OverVoltage);
+        }
+        if self.max_current_ma != 0 && reading.current_ma > self.max_current_ma {
+            return Some(Fault::OverCurrent);
+        }
+        if self.max_power_mw != 0 && reading.active_power_mw.unsigned_abs() > self.max_power_mw {
+            return Some(Fault::OverPower);
+        }
+        None
+    }
 }
 
 impl Default for ProtectionConfig {
     fn default() -> Self {
         Self::DEFAULT
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtectionAction {
-    None,
-    Trip(TripReason),
-    Restart,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProtectionEngine {
-    config: ProtectionConfig,
-    pending: Option<TripReason>,
-    pending_since_ms: u32,
-    tripped: Option<TripReason>,
-    safe_since_ms: Option<u32>,
-    restore_relay: bool,
-}
-
-impl ProtectionEngine {
-    pub const fn new(config: ProtectionConfig) -> Self {
-        Self {
-            config,
-            pending: None,
-            pending_since_ms: 0,
-            tripped: None,
-            safe_since_ms: None,
-            restore_relay: false,
-        }
-    }
-
-    pub const fn trip_reason(&self) -> Option<TripReason> {
-        self.tripped
-    }
-
-    pub const fn sample_violation(&self, sample: ElectricalSample) -> Option<TripReason> {
-        self.violation(sample)
-    }
-
-    pub fn clear_latch(&mut self) {
-        self.pending = None;
-        self.tripped = None;
-        self.safe_since_ms = None;
-        self.restore_relay = false;
-    }
-
-    pub fn update(
-        &mut self,
-        now_ms: u32,
-        sample: ElectricalSample,
-        relay_was_on: bool,
-    ) -> ProtectionAction {
-        let violation = self.violation(sample);
-
-        if let Some(tripped) = self.tripped {
-            if violation.is_some() {
-                self.safe_since_ms = None;
-                return ProtectionAction::None;
-            }
-            if !tripped.is_voltage() || !self.config.auto_restart_voltage || !self.restore_relay {
-                return ProtectionAction::None;
-            }
-
-            let safe_since = *self.safe_since_ms.get_or_insert(now_ms);
-            if elapsed(now_ms, safe_since) >= self.config.restart_delay_ms {
-                self.clear_latch();
-                return ProtectionAction::Restart;
-            }
-            return ProtectionAction::None;
-        }
-
-        let Some(reason) = violation else {
-            self.pending = None;
-            return ProtectionAction::None;
-        };
-
-        // The delay runs over the whole time outside the limits. A load near
-        // the rating alternates between over-current and over-power samples,
-        // which must not restart it.
-        if self.pending.replace(reason).is_none() {
-            self.pending_since_ms = now_ms;
-            return ProtectionAction::None;
-        }
-
-        if elapsed(now_ms, self.pending_since_ms) < self.config.trip_delay_ms {
-            return ProtectionAction::None;
-        }
-
-        self.pending = None;
-        self.tripped = Some(reason);
-        self.restore_relay = relay_was_on;
-        ProtectionAction::Trip(reason)
-    }
-
-    const fn violation(&self, sample: ElectricalSample) -> Option<TripReason> {
-        if self.config.min_voltage_mv != 0 && sample.voltage_mv < self.config.min_voltage_mv {
-            return Some(TripReason::UnderVoltage);
-        }
-        if self.config.max_voltage_mv != 0 && sample.voltage_mv > self.config.max_voltage_mv {
-            return Some(TripReason::OverVoltage);
-        }
-        if self.config.max_current_ma != 0 && sample.current_ma > self.config.max_current_ma {
-            return Some(TripReason::OverCurrent);
-        }
-        if self.config.max_power_mw != 0
-            && sample.active_power_mw.unsigned_abs() > self.config.max_power_mw
-        {
-            return Some(TripReason::OverPower);
-        }
-        None
-    }
-}
-
-const fn elapsed(now: u32, since: u32) -> u32 {
-    now.wrapping_sub(since)
 }
 
 /// Extends a wrapping hardware tick counter into a wrapping millisecond clock.
@@ -253,6 +125,9 @@ pub struct TickMillis {
 }
 
 impl TickMillis {
+    /// Power of two, so the compiler shifts.
+    const SHORT_GAP_MS: u32 = 64;
+
     pub const fn new(ticks_per_ms: u32, initial_ticks: u32) -> Option<Self> {
         if ticks_per_ms == 0 {
             return None;
@@ -273,6 +148,18 @@ impl TickMillis {
         let elapsed_ticks = ticks.wrapping_sub(self.last_ticks);
         self.last_ticks = ticks;
 
+        // The usual case, a call every few milliseconds, does not divide.
+        if elapsed_ticks / Self::SHORT_GAP_MS <= self.ticks_per_ms
+            && let Some(mut remainder) = self.remainder_ticks.checked_add(elapsed_ticks)
+        {
+            while remainder >= self.ticks_per_ms {
+                remainder -= self.ticks_per_ms;
+                self.millis = self.millis.wrapping_add(1);
+            }
+            self.remainder_ticks = remainder;
+            return self.millis;
+        }
+
         let total_ticks = u64::from(self.remainder_ticks) + u64::from(elapsed_ticks);
         let ticks_per_ms = u64::from(self.ticks_per_ms);
         let elapsed_ms = total_ticks / ticks_per_ms;
@@ -285,6 +172,8 @@ impl TickMillis {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordError {
     InvalidChecksum,
+    /// Valid checksum, but a value this firmware does not know.
+    UnknownValue,
 }
 
 /// Sixteen-byte wear-journal record: sequence, energy in mWh, CRC-32.
@@ -325,53 +214,67 @@ impl EnergyRecord {
     }
 }
 
-/// Wear-journal record persisting the controller's relay state and
-/// monotonic lifetime energy across reboots.
+/// Safety state that outlives a restart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredSafety {
+    pub fault: Option<Fault>,
+    /// See [`SafetyGuard::at_risk`].
+    pub at_risk: bool,
+    /// Watchdog resets since the last hour of normal running.
+    pub watchdog_resets: u8,
+}
+
+/// The plug state in the wear-leveled application log.
 ///
-/// Distinct from [`EnergyRecord`]: this stores full microwatt-hour
-/// precision (matching `bl0942::EnergyTracker`/`bl0937::Bl0937`'s native
-/// `total_uwh()` unit) instead of rounding to milliwatt-hours, and also
-/// carries the relay's last commanded state so `StartupBehavior::Previous`
-/// has a real value to restore. `sequence` lets a product's application-NV
-/// store (`LogStructuredNv`) detect the newest of several wear-leveled
-/// copies the same way [`EnergyRecord`] does.
+/// Relay and safety state share one record, so a power cut during a write
+/// leaves either the old pair or the new one, never "on" with a lost trip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlugStateRecord {
     pub sequence: u32,
     pub relay_on: bool,
+    pub safety: StoredSafety,
     pub energy_uwh: u64,
 }
 
 impl PlugStateRecord {
-    pub const LEN: usize = 17;
-
-    pub const fn new(sequence: u32, relay_on: bool, energy_uwh: u64) -> Self {
-        Self {
-            sequence,
-            relay_on,
-            energy_uwh,
-        }
-    }
+    pub const LEN: usize = 19;
+    const RELAY_ON: u8 = 1 << 0;
+    const AT_RISK: u8 = 1 << 1;
 
     pub fn encode(self) -> [u8; Self::LEN] {
         let mut bytes = [0u8; Self::LEN];
         bytes[0..4].copy_from_slice(&self.sequence.to_le_bytes());
-        bytes[4] = u8::from(self.relay_on);
-        bytes[5..13].copy_from_slice(&self.energy_uwh.to_le_bytes());
-        let checksum = crc32(&bytes[..13]);
-        bytes[13..17].copy_from_slice(&checksum.to_le_bytes());
+        bytes[4] = if self.relay_on { Self::RELAY_ON } else { 0 }
+            | if self.safety.at_risk {
+                Self::AT_RISK
+            } else {
+                0
+            };
+        bytes[5] = Fault::code(self.safety.fault);
+        bytes[6] = self.safety.watchdog_resets;
+        bytes[7..15].copy_from_slice(&self.energy_uwh.to_le_bytes());
+        let checksum = crc32(&bytes[..15]);
+        bytes[15..19].copy_from_slice(&checksum.to_le_bytes());
         bytes
     }
 
     pub fn decode(bytes: [u8; Self::LEN]) -> Result<Self, RecordError> {
-        let expected = u32::from_le_bytes(bytes[13..17].try_into().unwrap_or([0; 4]));
-        if crc32(&bytes[..13]) != expected {
+        let expected = u32::from_le_bytes(bytes[15..19].try_into().unwrap_or([0; 4]));
+        if crc32(&bytes[..15]) != expected {
             return Err(RecordError::InvalidChecksum);
+        }
+        if bytes[4] & !(Self::RELAY_ON | Self::AT_RISK) != 0 {
+            return Err(RecordError::UnknownValue);
         }
         Ok(Self {
             sequence: u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4])),
-            relay_on: bytes[4] != 0,
-            energy_uwh: u64::from_le_bytes(bytes[5..13].try_into().unwrap_or([0; 8])),
+            relay_on: bytes[4] & Self::RELAY_ON != 0,
+            safety: StoredSafety {
+                fault: Fault::from_code(bytes[5]).map_err(|_| RecordError::UnknownValue)?,
+                at_risk: bytes[4] & Self::AT_RISK != 0,
+                watchdog_resets: bytes[6],
+            },
+            energy_uwh: u64::from_le_bytes(bytes[7..15].try_into().unwrap_or([0; 8])),
         })
     }
 }
@@ -392,100 +295,6 @@ fn crc32(bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
-    fn nominal() -> ElectricalSample {
-        ElectricalSample {
-            voltage_mv: 230_000,
-            current_ma: 1_000,
-            active_power_mw: 200_000,
-            frequency_millihz: Some(50_000),
-            total_energy_uwh: 1_500_000,
-        }
-    }
-
-    #[test]
-    fn voltage_trip_requires_sustained_violation_and_can_restart() {
-        let mut engine = ProtectionEngine::new(ProtectionConfig {
-            trip_delay_ms: 5_000,
-            auto_restart_voltage: true,
-            restart_delay_ms: 10_000,
-            ..ProtectionConfig::default()
-        });
-        let mut over = nominal();
-        over.voltage_mv = 260_000;
-        assert_eq!(engine.update(1_000, over, true), ProtectionAction::None);
-        assert_eq!(
-            engine.update(6_000, over, true),
-            ProtectionAction::Trip(TripReason::OverVoltage)
-        );
-        assert_eq!(
-            engine.update(7_000, nominal(), false),
-            ProtectionAction::None
-        );
-        assert_eq!(
-            engine.update(17_000, nominal(), false),
-            ProtectionAction::Restart
-        );
-        assert_eq!(engine.trip_reason(), None);
-    }
-
-    #[test]
-    fn current_trip_stays_latched() {
-        let mut engine = ProtectionEngine::new(ProtectionConfig {
-            trip_delay_ms: 0,
-            auto_restart_voltage: true,
-            ..ProtectionConfig::default()
-        });
-        let mut overload = nominal();
-        overload.current_ma = 20_000;
-        assert_eq!(engine.update(10, overload, true), ProtectionAction::None);
-        assert_eq!(
-            engine.update(10, overload, true),
-            ProtectionAction::Trip(TripReason::OverCurrent)
-        );
-        assert_eq!(
-            engine.update(100_000, nominal(), false),
-            ProtectionAction::None
-        );
-    }
-
-    #[test]
-    fn alternating_violations_do_not_restart_the_trip_delay() {
-        let mut engine = ProtectionEngine::new(ProtectionConfig::DEFAULT);
-        let mut current = nominal();
-        current.current_ma = 16_050;
-        let mut power = nominal();
-        power.active_power_mw = 3_700_000;
-        for second in 0..5 {
-            let sample = if second % 2 == 0 { current } else { power };
-            assert_eq!(
-                engine.update(second * 1_000, sample, true),
-                ProtectionAction::None
-            );
-        }
-        assert_eq!(
-            engine.update(5_000, power, true),
-            ProtectionAction::Trip(TripReason::OverPower)
-        );
-    }
-
-    #[test]
-    fn a_safe_sample_restarts_the_trip_delay() {
-        let mut engine = ProtectionEngine::new(ProtectionConfig::DEFAULT);
-        let mut overload = nominal();
-        overload.current_ma = 17_000;
-        assert_eq!(engine.update(0, overload, true), ProtectionAction::None);
-        assert_eq!(
-            engine.update(4_000, nominal(), true),
-            ProtectionAction::None
-        );
-        assert_eq!(engine.update(5_000, overload, true), ProtectionAction::None);
-        assert_eq!(engine.update(9_999, overload, true), ProtectionAction::None);
-        assert_eq!(
-            engine.update(10_000, overload, true),
-            ProtectionAction::Trip(TripReason::OverCurrent)
-        );
-    }
-
     #[test]
     fn over_current_protection_must_stay_within_the_rating() {
         assert!(ProtectionConfig::DEFAULT.is_within_rating());
@@ -501,15 +310,41 @@ mod tests {
     }
 
     #[test]
-    fn settings_apply_startup_and_led_policy() {
-        let settings = PlugSettings {
-            startup_behavior: StartupBehavior::On,
-            led_mode: LedMode::FollowRelay,
-            button_locked: true,
+    fn a_healthy_supply_never_violates_the_voltage_limits() {
+        // EN 50160: 230 V within 10 %.
+        for voltage_mv in [207_000, 230_000, 253_000, 260_000] {
+            let reading = Reading {
+                voltage_mv,
+                current_ma: 0,
+                active_power_mw: 0,
+            };
+            assert_eq!(ProtectionConfig::DEFAULT.violation(reading), None);
+        }
+    }
+
+    #[test]
+    fn feed_in_counts_towards_the_power_limit() {
+        let reading = Reading {
+            voltage_mv: 230_000,
+            current_ma: 15_900,
+            active_power_mw: -3_700_000,
         };
-        assert!(settings.startup_relay(false));
-        assert!(settings.led_mode.led_on(true));
-        assert!(!settings.led_mode.led_on(false));
+        assert_eq!(
+            ProtectionConfig::DEFAULT.violation(reading),
+            Some(Fault::OverPower)
+        );
+    }
+
+    #[test]
+    fn startup_behavior_selects_the_relay_state() {
+        for (startup_behavior, expected) in [
+            (StartupBehavior::Off, [false, false]),
+            (StartupBehavior::On, [true, true]),
+            (StartupBehavior::Previous, [false, true]),
+        ] {
+            let settings = PlugSettings { startup_behavior };
+            assert_eq!([false, true].map(|on| settings.startup_relay(on)), expected);
+        }
     }
 
     #[test]
@@ -519,6 +354,19 @@ mod tests {
         assert_eq!(clock.update(1_099), 0);
         assert_eq!(clock.update(1_100), 1);
         assert_eq!(clock.millis(), 1);
+    }
+
+    #[test]
+    fn tick_millis_agrees_for_short_and_long_gaps() {
+        let mut stepped = TickMillis::new(24_000, 5).unwrap();
+        let mut ticks = 5u32;
+        for _ in 0..1_000 {
+            ticks = ticks.wrapping_add(250_123);
+            stepped.update(ticks);
+        }
+        let mut at_once = TickMillis::new(24_000, 5).unwrap();
+        assert_eq!(at_once.update(ticks), stepped.millis());
+        assert_eq!(at_once, stepped);
     }
 
     #[test]
@@ -543,24 +391,50 @@ mod tests {
         );
     }
 
-    #[test]
-    fn plug_state_record_round_trips_relay_and_full_precision_energy() {
-        let record = PlugStateRecord::new(7, true, 1_234_567_890_123);
-        let encoded = record.encode();
-        assert_eq!(PlugStateRecord::decode(encoded), Ok(record));
-
-        let off = PlugStateRecord::new(8, false, 0);
-        assert_eq!(PlugStateRecord::decode(off.encode()), Ok(off));
+    fn record() -> PlugStateRecord {
+        PlugStateRecord {
+            sequence: 7,
+            relay_on: true,
+            safety: StoredSafety {
+                fault: Some(Fault::OverCurrent),
+                at_risk: true,
+                watchdog_resets: 2,
+            },
+            energy_uwh: 1_234_567_890_123,
+        }
     }
 
     #[test]
-    fn plug_state_record_detects_corruption() {
-        let record = PlugStateRecord::new(1, true, 42);
-        let mut corrupt = record.encode();
-        corrupt[9] ^= 0x01;
-        assert_eq!(
-            PlugStateRecord::decode(corrupt),
-            Err(RecordError::InvalidChecksum)
-        );
+    fn plug_state_record_round_trips() {
+        assert_eq!(PlugStateRecord::decode(record().encode()), Ok(record()));
+        let plain = PlugStateRecord {
+            sequence: 8,
+            relay_on: false,
+            safety: StoredSafety::default(),
+            energy_uwh: 0,
+        };
+        assert_eq!(PlugStateRecord::decode(plain.encode()), Ok(plain));
+    }
+
+    #[test]
+    fn plug_state_record_detects_damage_and_unknown_values() {
+        for index in 0..PlugStateRecord::LEN {
+            let mut damaged = record().encode();
+            damaged[index] ^= 0x01;
+            assert_eq!(
+                PlugStateRecord::decode(damaged),
+                Err(RecordError::InvalidChecksum)
+            );
+        }
+        for (index, value) in [(4, 0x80), (5, 200)] {
+            let mut unknown = record().encode();
+            unknown[index] = value;
+            let checksum = crc32(&unknown[..15]);
+            unknown[15..].copy_from_slice(&checksum.to_le_bytes());
+            assert_eq!(
+                PlugStateRecord::decode(unknown),
+                Err(RecordError::UnknownValue)
+            );
+        }
     }
 }

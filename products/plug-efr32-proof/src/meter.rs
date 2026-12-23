@@ -1,15 +1,21 @@
 //! Development-only fixed meter used until BRD4181A IADC wiring is proven.
 
-use plug_router_app::{MeterService, MeterServiceOutcome};
-use zigbee_plug_core::ElectricalSample;
+use plug_router_app::MeterService;
+use zigbee_plug_core::{ElectricalSample, Reading};
 
-pub const SAMPLE_INTERVAL_MS: u32 = 5_000;
+pub const READING_INTERVAL_MS: u32 = 1_000;
 pub const DEVELOPMENT_ONLY: bool = true;
 
-/// Synthetic zero-load readings; never substitute these for calibrated data.
+/// Synthetic zero load; never substitute this for calibrated data.
+pub const READING: Reading = Reading {
+    voltage_mv: 230_000,
+    current_ma: 0,
+    active_power_mw: 0,
+};
+
+/// Reports [`READING`] to the clusters once per start.
 pub struct DevelopmentFixedMeter {
     total_energy_uwh: u64,
-    last_sample_ms: u32,
     emitted: bool,
 }
 
@@ -17,18 +23,7 @@ impl DevelopmentFixedMeter {
     pub const fn new() -> Self {
         Self {
             total_energy_uwh: 0,
-            last_sample_ms: 0,
             emitted: false,
-        }
-    }
-
-    const fn sample(&self) -> ElectricalSample {
-        ElectricalSample {
-            voltage_mv: 230_000,
-            current_ma: 0,
-            active_power_mw: 0,
-            frequency_millihz: Some(50_000),
-            total_energy_uwh: self.total_energy_uwh,
         }
     }
 }
@@ -48,31 +43,34 @@ impl MeterService for DevelopmentFixedMeter {
         self.total_energy_uwh
     }
 
-    fn service(&mut self, now_ms: u32) -> MeterServiceOutcome {
-        if self.emitted && now_ms.wrapping_sub(self.last_sample_ms) < SAMPLE_INTERVAL_MS {
-            return MeterServiceOutcome::Idle;
+    fn take_sample(&mut self) -> Option<ElectricalSample> {
+        if core::mem::replace(&mut self.emitted, true) {
+            return None;
         }
-        self.emitted = true;
-        self.last_sample_ms = now_ms;
-        MeterServiceOutcome::Sample(self.sample())
+        Some(ElectricalSample {
+            voltage_mv: READING.voltage_mv,
+            current_ma: READING.current_ma,
+            active_power_mw: READING.active_power_mw,
+            frequency_millihz: Some(50_000),
+            total_energy_uwh: self.total_energy_uwh,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zigbee_plug_core::ProtectionConfig;
 
     #[test]
     fn fixed_meter_is_labeled_and_never_invents_energy() {
         assert!(core::hint::black_box(DEVELOPMENT_ONLY));
+        assert_eq!(ProtectionConfig::DEFAULT.violation(READING), None);
         let mut meter = DevelopmentFixedMeter::new();
         meter.restore_energy_uwh(123_456);
-        let MeterServiceOutcome::Sample(sample) = meter.service(0) else {
-            panic!("first fixed sample");
-        };
+        let sample = meter.take_sample().unwrap();
         assert_eq!(sample.total_energy_uwh, 123_456);
-        assert_eq!(sample.current_ma, 0);
-        assert_eq!(sample.active_power_mw, 0);
-        assert_eq!(meter.service(1), MeterServiceOutcome::Idle);
+        assert_eq!((sample.current_ma, sample.active_power_mw), (0, 0));
+        assert_eq!(meter.take_sample(), None);
     }
 }

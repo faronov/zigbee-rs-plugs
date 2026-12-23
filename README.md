@@ -1,7 +1,7 @@
 # zigbee-rs-plugs
 
 Pure-Rust, heap-free smart-plug products built on
-[`zigbee-rs@e44b931`](https://github.com/faronov/zigbee-rs/tree/e44b931d4fe9c3457bf9e17674ed7806c415fc66).
+[`zigbee-rs@d53beb5`](https://github.com/faronov/zigbee-rs/tree/d53beb52b19ced351c056550085fbddbde1485ea).
 
 The repository is the plug side of the core's cross-platform application
 model. It keeps application/profile behavior, product policy,
@@ -20,14 +20,15 @@ product policy/storage + board resources + platform MAC/HAL
 ## Cross-platform application model
 
 [`plug-router-app`](apps/plug-router/) contains the shared smart-plug lifecycle:
-local relay reconciliation, protection vetoes, bounded metering service,
-meter-health fail-closed latching, 100 ms On/Off processing, wear-bounded
-application checkpoints, network-status mapping, and synchronous relay-off
-factory-reset ordering.
+relay and OnOff reconciliation, restart policy, 100 ms On/Off processing,
+wear-bounded application checkpoints, network-status mapping, and relay-off
+factory-reset ordering. Protection, relay, button and watchdog policy live in
+[`plug-core`](plug-core/) and [`plug-controller`](plug-controller/) and run in
+the platform's control interrupt, independent of Zigbee.
 
 - `PlugRouterApp` composes that behavior with
   `router_app::ParentRouterApp`. It requires a parent-capable MAC and a durable
-  child-table store. All six TLSR8258 products use this path.
+  child-table store. The TLSR8258 products use this path.
 - `AlwaysOnEndDevicePlugApp` composes the same private behavior core with
   `router_app::AlwaysOnEndDeviceApp`. The EFR32 proof uses this path: a
   conformant receiver-on End Device that compiles without
@@ -46,23 +47,19 @@ persistence, and reset model.
 All plug products share one button policy, implemented in
 `zigbee_plug_controller::button_action` and covered by host tests:
 
-- **short press, commissioned:** toggle the relay and report OnOff, also while
-  the network is unreachable;
-- **short press, factory-new:** start Network Steering; the LED blinks while
-  searching or joining;
-- **short press, trip latched:** clear the protection or meter trip;
-- **hold for 4 s:** relay Off, factory reset, then pair again immediately.
+- **short press:** toggle the relay and report OnOff, paired or not;
+- **short press, fault latched:** clear the fault; the relay stays off;
+- **hold for 4 s:** relay Off, factory reset, then pairing.
 
 A never-commissioned plug starts pairing by itself on power-up. After a
-coordinator Leave/Remove the plug stays dark and waits for a short press,
-following the zigbee-rs `e44b931` router policy. Details:
+coordinator Leave/Remove the plug stays dark until the button is held. Details:
 [architecture](docs/architecture.md#button-and-commissioning).
 
 ## Validation status
 
 | Target | Role | Validation reached | Not proven |
 |---|---|---|---|
-| Six TLSR8258 plug products | Child-capable parent `Router` | Host tests plus tc32 compile, link, layout, symbol, AES-backend, static-stack, and size gates | Any physical plug operation |
+| Two TLSR8258 plug products | Child-capable parent `Router` | Host tests plus tc32 compile, link, layout, symbol, AES-backend, static-stack, and size gates | Any physical plug operation |
 | EFR32MG21 BRD4181A proof | Always-on `EndDevice`, no routing/children | Host tests plus locked ARM release build and ELF/source/layout verifier | GPIO, flash, radio, commissioning, reset, safety, metering, or long-duration behavior on hardware |
 
 The EFR32 target is a **relay-only portability proof**. Its PC3/EXP10 signal is
@@ -82,16 +79,13 @@ this repository is hardware-qualified, and no OTA image is published.
 
 ## Product targets
 
-The TLSR8258 firmware has exactly six compile-time product features:
-
 | Feature | Stock identity | Board/meter | Flash |
 |---|---|---|---:|
-| `tz3000-gjnozsaz-1m` | `_TZ3000_gjnozsaz` / `TS011F` | TS011F PC2 relay, BL0942 UART | 1 MiB |
-| `tz3000-gjnozsaz-512k` | `_TZ3000_gjnozsaz` / `TS011F` | TS011F PC2 relay, BL0942 UART | 512 KiB |
 | `tz3000-w0qqde0g` | `_TZ3000_w0qqde0g` / `TS011F` | TS011F PC2 relay, BL0942 UART | 1 MiB |
-| `tz3000-zloso4jk` | `_TZ3000_zloso4jk` / `TS011F` | TS011F PC2 relay, BL0942 UART | 1 MiB |
-| `legacy-bl0937-pd6` | unknown manufacturer / `TS011F` | legacy PD6 relay, BL0937 pulses | 1 MiB |
-| `zbeacon-ts011f-512k` | `Zbeacon` / `TS011F` | Zbeacon PD2 relay, BL0937 pulses | 512 KiB |
+| `tz3000-gjnozsaz-1m` | `_TZ3000_gjnozsaz` / `TS011F` | TS011F PC2 relay, BL0942 UART | 1 MiB |
+
+Four more products are described but disabled, each for a stated reason:
+[hardware catalog](docs/hardware.md#tlsr8258-product-matrix).
 
 `_TZ3000_gjnozsaz` exists with two flash geometries. A model or manufacturer
 string alone is not sufficient to select a safe image. Exact build commands,
@@ -103,8 +97,8 @@ current measured sizes, partition constraints, and hardware gates are in
 ```text
 apps/plug-router/       shared cross-platform router plug application
 drivers/                metering-chip protocols and conversion
-plug-core/              hardware-independent settings/protection/records
-plug-controller/        shared relay, button, LED, and protection behavior
+plug-core/              safety guard, limits, settings, and records
+plug-controller/        control service: relay, button, LED, and watchdog policy
 zigbee-plug-profile/    reusable Smart Plug endpoint and ZCL mapping
 boards/                 fitted pins and exclusive physical resources
 products/               identity, policy, storage, and memory layout
@@ -118,7 +112,7 @@ docs/                   architecture, hardware, evidence, and safety
 ## Development checkout
 
 The manifests pin every core/HAL dependency to immutable `zigbee-rs` commit
-[`e44b931d4fe9c3457bf9e17674ed7806c415fc66`](https://github.com/faronov/zigbee-rs/commit/e44b931d4fe9c3457bf9e17674ed7806c415fc66).
+[`d53beb52b19ced351c056550085fbddbde1485ea`](https://github.com/faronov/zigbee-rs/commit/d53beb52b19ced351c056550085fbddbde1485ea).
 Cargo fetches that revision directly; an adjacent core checkout is not
 required.
 
@@ -152,7 +146,7 @@ The two firmware roots are validated separately:
   ```
 
 Development links in these documents intentionally target the reviewed
-[`e44b931`](https://github.com/faronov/zigbee-rs/tree/e44b931d4fe9c3457bf9e17674ed7806c415fc66)
+[`d53beb5`](https://github.com/faronov/zigbee-rs/tree/d53beb52b19ced351c056550085fbddbde1485ea)
 core revision.
 Read [docs/safety.md](docs/safety.md) before connecting any programmer or
 load. Hardware and protocol provenance is listed in

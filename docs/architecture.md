@@ -30,8 +30,9 @@ platform MAC/HAL
 
 - `zigbee-plug-profile` owns the reusable Smart Plug endpoint and its On/Off,
   Electrical Measurement, and Metering mapping.
-- `plug-core` and `plug-controller` own chip-independent settings, protection,
-  button/LED behavior, relay reconciliation, and persistent record formats.
+- `plug-core` owns the safety guard, limits, settings and the stored record.
+  `plug-controller` combines the guard with button, LED and watchdog policy in
+  one `ControlService`.
 - [`apps/plug-router`](../apps/plug-router/) owns the common router lifecycle
   described below. It knows only narrow capabilities (`LocalControl`,
   `MeterService`, `PlugClock`, and `NvStorage`), never GPIO registers or a
@@ -91,7 +92,7 @@ Their only difference is the statically selected network frontend.
 ### `PlugRouterApp`
 
 `PlugRouterApp` wraps
-[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/e44b931d4fe9c3457bf9e17674ed7806c415fc66/apps/router/src/app.rs).
+[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/d53beb52b19ced351c056550085fbddbde1485ea/apps/router/src/app.rs).
 It requires:
 
 - a `ParentMacDriver`;
@@ -99,12 +100,12 @@ It requires:
 - a `ChildTableStore`, normally through `PersistentChildren`.
 
 It therefore links child admission/serving and restores a durable child table
-before parent service begins. All six TLSR8258 products use this composition.
+before parent service begins. The TLSR8258 products use this composition.
 
 ### `AlwaysOnEndDevicePlugApp`
 
 `AlwaysOnEndDevicePlugApp` wraps
-[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/e44b931d4fe9c3457bf9e17674ed7806c415fc66/apps/router/src/app.rs).
+[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/d53beb52b19ced351c056550085fbddbde1485ea/apps/router/src/app.rs).
 It needs only `MacDriver`, and its role is statically
 `zigbee_runtime::role::EndDevice`.
 
@@ -120,48 +121,54 @@ child journal.
 
 The private core is the single implementation of:
 
-- application-state restore and startup relay reconciliation;
-- local button selection copied into the ZCL OnOff attribute, then
-  acknowledged back to the platform service;
-- unconditional protection veto after local and network commands;
-- startup relay interlock until the first safe electrical sample;
-- fail-closed meter-health latching for dropped/reset/stale input;
+- the restart policy: previous relay state, or a fault that keeps it off;
+- the exchange between the ZCL OnOff attribute and the relay, both ways. A
+  local change wins, and an On the guard refuses becomes Off;
+- storing a changed relay or safety state before the next network step, and
+  energy every 60 seconds;
 - the mandatory 100 ms On/Off tick;
-- one bounded, nonblocking meter service per application step, reported as a
-  safety pass that the platform's watchdog feeding depends on;
-- electrical-sample delivery to the protection engine;
-- relay-change or 60-second application-state checkpoints;
+- cluster values from the newest meter sample;
 - network-status-to-LED mapping;
-- synchronous physical relay-off acknowledgement before local or
-  network-requested factory-reset persistence/network work;
-- deferred network reset commit so application Off is durable before security
-  state and the parent child journal are cleared;
-- interrupt-owned sticky relay inhibits for long-press and meter deadlines
-  while Zigbee futures are awaiting;
-- network-aware short-press handling: the main loop publishes the network
-  membership to the platform button service and resolves its commissioning
-  requests (see [Button and commissioning](#button-and-commissioning)).
+- relay off, then the checkpoint, before a local or network-requested factory
+  reset clears security state and the child journal.
+
+It does **not** decide about protection. That is `SafetyGuard`, reached only
+through `ControlService`.
 
 The finite `step()` sequence is intentionally observable and host-tested.
-Platform-specific Timer1/SysTick code only implements `LocalControl`; it does
-not own ZCL or network state.
+
+### Control interrupt
+
+`LocalControl` has one method: use the `ControlService` with the platform's
+control interrupt masked. The interrupt itself runs every 10 ms:
+
+```text
+meter link -> SafetyGuard readings
+          -> ControlService::tick: deadlines, button, LED
+          -> drive relay and LED
+          -> feed the watchdog, if the main loop is alive
+```
+
+The host tests run the same `ControlService` against a simulated interrupt, so
+they cover what happens while the main loop is blocked. Platform code owns pins,
+timer and UART, and no policy.
+
+On TLSR8258 the interrupt must stay short: while it runs, an acknowledgement
+waits. A tick does no division, and a complete meter frame costs a few
+multiplications once a second.
 
 ## Platform compositions
 
 ### TLSR8258 parent plugs
 
-`firmware/tlsr8258-plug` selects exactly one of six product features. All
-share one composition (`src/app.rs`); only the fitted meter differs:
+`firmware/tlsr8258-plug` selects exactly one product feature. Both products
+share one composition (`src/app.rs`) and the BL0942 on PB1/PB7.
 
-- BL0942 products construct PB1/PB7 UART metering;
-- BL0937 products construct the appropriate pulse-capture pins and product
-  calibration.
-
-Both build `ParentRouterApp + PersistentChildren + PlugRouterApp`. Timer0
-provides the application clock; Timer1 provides the independent 10 ms
-button/relay/LED, meter-deadline and hardware-watchdog service. Every object
-that lives until reset (device, stores, application, root future) sits in
-static RAM the linker accounts for, not on the stack.
+It builds `ParentRouterApp + PersistentChildren + PlugRouterApp`. Timer0
+provides the application clock, Timer1 the control interrupt, which starts
+before storage is opened. Every object that lives until reset (device, stores,
+application, root future) sits in static RAM the linker accounts for, not on
+the stack.
 
 ### EFR32MG21 BRD4181A relay proof
 
@@ -240,41 +247,27 @@ branch.
 
 ## Button and commissioning
 
-The platform button service runs every 10 ms in interrupt context (TLSR8258
-Timer1, EFR32MG21 SysTick). It debounces with
-`zigbee_plug_controller::ButtonGesture` and classifies each completed gesture
-with the pure, host-tested `zigbee_plug_controller::button_action`:
+The control interrupt debounces the button and maps each completed gesture with
+the pure, host-tested `zigbee_plug_controller::button_action`:
 
-| Gesture | Safety trip latched | Commissioned | Action |
-|---|---|---|---|
-| hold for 4 s | any | any | `FactoryReset` |
-| short press | yes | any | `ClearTrip` |
-| short press | no | yes | `ToggleRelay` |
-| short press | no | no | `RequestCommissioning` |
+| Gesture | Fault latched | Action |
+|---|---|---|
+| hold for 4 s | any | `FactoryReset` |
+| short press | yes | `ClearTrip` |
+| short press | no | `ToggleRelay` |
 
-A commissioned plug whose network is unreachable, or that is still rejoining,
-counts as commissioned: the button must always switch the load.
+The button always switches the load, whether the plug is paired, unpaired, or
+still searching. The interrupt never touches Zigbee state: `FactoryReset` opens
+the relay, holds it open, and leaves a request that `PlugCore::step` takes.
 
-The interrupt never touches Zigbee state. `RequestCommissioning` latches a
-flag and starts the searching blink; `PlugCore::step` drains it and calls the
-frontend's `request_commissioning()`. The membership that the interrupt
-reads is published by the main loop through
-`LocalControl::set_commissioned` after initialization and after every
-network step, so it can be stale for at most one step. If the node joined in
-that window `PlugCore` toggles the relay through ZCL instead, so a press is
-never lost. A request latched while a
-factory reset is pending stays queued and is serviced on the step after the
-reset, so a press made just after a coordinator Leave still starts pairing.
-
-Commissioning follows the shared router frontend at zigbee-rs `e44b931`:
+Commissioning follows the shared router frontend:
 
 - first power-up of a never-commissioned plug steers without a press, the
   common smart-plug pairing flow;
 - a coordinator Leave/Remove or a network-requested reset makes the plug
-  factory-new and waits for an explicit request. While waiting, `PlugCore`
-  shows `NetworkStatus::Offline` (LED dark) instead of the router's generic
-  "starting" status, so a removed plug stays visibly idle and off the air
-  until a short press;
+  factory-new. It then waits for the 4 s hold and shows
+  `NetworkStatus::Offline` (LED dark) instead of the router's generic
+  "starting" status, so a removed plug stays visibly idle and off the air;
 - the 4 s hold uses the core's urgent reset-and-recommission path and steers
   immediately, matching the core nRF52840 router reference. The core exposes
   no reset-then-wait operation, and a user holding the button intends to
@@ -334,6 +327,6 @@ and electrical validation.
 ## Core revision
 
 Every manifest pins the same immutable core commit,
-[`e44b931`](https://github.com/faronov/zigbee-rs/tree/e44b931d4fe9c3457bf9e17674ed7806c415fc66).
+[`d53beb5`](https://github.com/faronov/zigbee-rs/tree/d53beb52b19ced351c056550085fbddbde1485ea).
 The build helper also takes the static stack tool from that checkout, so the
 gate always matches the pinned core.

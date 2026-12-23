@@ -80,11 +80,8 @@ impl ZigbeePlug {
     /// Force the On/Off attribute directly, as the cluster's own On/Off
     /// command would, without waiting for a network frame.
     ///
-    /// This is how the controller crate enforces that the OnOff attribute
-    /// never claims "on" while `zigbee_plug_core::ProtectionEngine` has an
-    /// active trip: it calls `local_set_on(false)` so the ZCL-visible state
-    /// always matches the de-energized relay, instead of leaving a stale
-    /// "on" attribute that a client already believes took effect.
+    /// The application uses it to keep the attribute equal to the relay: after
+    /// a button press, and when the safety guard refuses or ends an On.
     pub fn local_set_on(&mut self, on: bool) {
         use zigbee_zcl::clusters::Cluster;
         use zigbee_zcl::clusters::on_off::{CMD_OFF, CMD_ON};

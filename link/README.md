@@ -1,11 +1,11 @@
 # Canonical TLSR8258 linker scripts
 
-Two scripts cover all six TLSR8258 products:
+One script per flash capacity:
 
 | Script | Flash capacity | Products |
 |---|---:|---|
-| `tlsr8258-512k.x` | 512 KiB | `tz3000-gjnozsaz-512k`, `zbeacon-ts011f-512k` |
-| `tlsr8258-1m.x` | 1 MiB | `legacy-bl0937-pd6`, `tz3000-gjnozsaz-1m`, `tz3000-w0qqde0g`, `tz3000-zloso4jk` |
+| `tlsr8258-1m.x` | 1 MiB | `tz3000-w0qqde0g`, `tz3000-gjnozsaz-1m` |
+| `tlsr8258-512k.x` | 512 KiB | none built; its products are disabled |
 
 The product crate selects its `FlashLayout`; the firmware feature and
 `build.rs` select the matching canonical script. Board crates do not select
@@ -60,9 +60,8 @@ or image/persistence violations.
 
 ## Why scripts are shared by geometry
 
-The six products differ in product identity, board/meter selection, and flash
-capacity. Their TLSR8258 cache/RAM and low-flash journal boundaries do not
-differ. One script per capacity prevents six near-identical copies from
+Products differ in identity, board, and flash capacity. Their TLSR8258 cache/RAM and low-flash journal boundaries do not
+differ. One script per capacity prevents near-identical copies from
 drifting.
 
 The address catalog in these scripts is cross-checked by host tests against

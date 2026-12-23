@@ -25,8 +25,7 @@ use router_app::{AlwaysOnEndDeviceApp, NoDiagnostics, RouterParts};
 use static_cell::StaticCell;
 use zigbee_mac::efr32s2::{Efr32s2RadioPhy, Efr32s2SoftMac};
 use zigbee_nwk::DeviceType;
-use zigbee_plug_controller::PlugController;
-use zigbee_plug_core::{PlugSettings, ProtectionConfig};
+use zigbee_plug_core::{PlugSettings, StartupCause};
 use zigbee_runtime::{
     ZigbeeDevice, node::ZigbeeNode, power::PowerMode, profile::ApplicationProfile, role::EndDevice,
 };
@@ -175,28 +174,23 @@ async fn main(_spawner: Spawner) {
     )
     .unwrap_or_else(|_| platform::reset());
 
-    let controller = PlugController::new(
-        PlugSettings::default(),
-        ProtectionConfig::default(),
-        plug_efr32_proof::policy::BUTTON_DEBOUNCE_MS,
-    );
-    let app = AlwaysOnEndDevicePlugApp::new(
-        end_device,
-        controller,
-        DevelopmentFixedMeter::new(),
-        application_store,
-        platform::EfrPlugClock,
-    )
-    .unwrap_or_else(|_| platform::reset());
-    let app = APP.init(app);
-
     platform::init_local_control(
         relay,
         led.into_led(),
         button.into_button(),
-        app.startup_outputs().relay_on,
         embassy_time::Instant::now().as_millis() as u32,
     );
+    // The proof has no watchdog, so every start is a plain one.
+    let app = AlwaysOnEndDevicePlugApp::new(
+        end_device,
+        PlugSettings::default(),
+        DevelopmentFixedMeter::new(),
+        application_store,
+        platform::EfrPlugClock,
+        StartupCause::PowerOn,
+    )
+    .unwrap_or_else(|_| platform::enter_fault());
+    let app = APP.init(app);
 
     if app.initialize().await.is_err() {
         platform::enter_fault();

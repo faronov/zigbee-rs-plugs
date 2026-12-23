@@ -1,21 +1,34 @@
 //! Geometry-aware factory identity and flash-voltage setup.
 
-use tlsr8258_hal::flash::FlashGeometry;
+use tlsr8258_hal::flash::{FlashGeometry, IEEE_SOURCE_FACTORY};
+
+/// Attempts to read the factory address before the plug gives up.
+const IDENTITY_ATTEMPTS: usize = 5;
 
 /// Read the factory EUI-64 of the product's declared flash geometry.
 ///
 /// The fitted JEDEC capacity is verified before the factory sector is read, so
 /// an image built for the other capacity cannot accept ordinary flash bytes as
-/// an identity. Returns `None`, the caller's fail-closed path, for an unknown
-/// capacity or a mismatch.
+/// an identity.
 ///
-/// No per-product offset is applied: only one firmware runs on a part at a
-/// time, and a coordinator recognizes the plug by this address.
+/// Only the factory address counts, read twice with the same result. The HAL
+/// would otherwise substitute an address derived from the flash ID, or one
+/// constant shared by all chips. The plug would then discard its network
+/// because it believes to be another device. `None` is the caller's
+/// fail-closed path: relay off, network state untouched.
 pub fn factory_ieee(flash_capacity: u32) -> Option<[u8; 8]> {
     let geometry = FlashGeometry::from_capacity(flash_capacity as usize)?;
-    let mut ieee_address = [0u8; 8];
-    tlsr8258_hal::flash::factory_ieee_for(geometry, &mut ieee_address).ok()?;
-    Some(ieee_address)
+    let mut previous = None;
+    for _ in 0..IDENTITY_ATTEMPTS {
+        let mut address = [0u8; 8];
+        let source = tlsr8258_hal::flash::factory_ieee_for(geometry, &mut address);
+        let current = (source == Ok(IEEE_SOURCE_FACTORY)).then_some(address);
+        if current.is_some() && current == previous {
+            return current;
+        }
+        previous = current;
+    }
+    None
 }
 
 /// Install Telink's real Zbit flash-voltage guard — an ADC-sampled,

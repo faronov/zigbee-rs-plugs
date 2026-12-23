@@ -1,20 +1,19 @@
 //! The plug as a Green Power Proxy Basic with durable APS tables.
 
-use core::cell::Cell;
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
 
 use plug_router_app::{
-    LocalControl, LocalRelaySelection, MeterFault, MeterService, MeterServiceOutcome, PlugClock,
-    PlugRouterApp, PlugRouterError, PlugStatus, RelayCommand, declare_green_power_endpoint,
+    LocalControl, MeterService, PlugClock, PlugRouterApp, PlugRouterError, PlugStatus,
+    declare_green_power_endpoint,
 };
 use router_app::{
     NoDiagnostics, NoSupervisor, ParentRouterApp, PersistentApsTables, PersistentChildren,
     RouterAppError, RouterParts, RouterPolicy,
 };
 use zigbee_mac::mock::MockMac;
-use zigbee_plug_controller::{NetworkStatus, PlugController};
-use zigbee_plug_core::{PlugSettings, ProtectionConfig};
+use zigbee_plug_controller::ControlService;
+use zigbee_plug_core::{ElectricalSample, PlugSettings, ProtectionConfig, StartupCause};
 use zigbee_plug_profile::ZigbeePlug;
 use zigbee_runtime::ZigbeeDevice;
 use zigbee_runtime::aps_table_store::RamApsTableStore;
@@ -28,34 +27,12 @@ use zigbee_runtime::security_store::RamSecurityStateStore;
 
 static POLICY: RouterPolicy = RouterPolicy::DEFAULT;
 
-struct IdleLocal;
+struct IdleLocal(ControlService);
 
 impl LocalControl for IdleLocal {
-    fn set_network_status(&mut self, _: NetworkStatus) {}
-    fn take_local_selection(&mut self, _: &mut u32) -> Option<LocalRelaySelection> {
-        None
+    fn with_control<R>(&mut self, f: impl FnOnce(&mut ControlService, u32) -> R) -> R {
+        f(&mut self.0, 0)
     }
-    fn acknowledge_local_selection(&mut self, _: u32) {}
-    fn take_clear_trip_requested(&mut self) -> bool {
-        false
-    }
-    fn take_factory_reset_requested(&mut self) -> bool {
-        false
-    }
-    fn set_commissioned(&mut self, _: bool) {}
-    fn note_safety_pass(&mut self) {}
-    fn take_commissioning_requested(&mut self) -> bool {
-        false
-    }
-    fn take_meter_timeout(&mut self) -> Option<MeterFault> {
-        None
-    }
-    fn arm_meter_timeout(&mut self, _: u32, _: MeterFault) {}
-    fn disarm_meter_timeout(&mut self) {}
-    fn release_meter_timeout_inhibit(&mut self) {}
-    fn release_factory_reset_inhibit(&mut self) {}
-    fn apply_relay(&mut self, _: RelayCommand) {}
-    fn force_relay_off_sync(&mut self) {}
 }
 
 struct IdleMeter;
@@ -65,16 +42,16 @@ impl MeterService for IdleMeter {
     fn total_energy_uwh(&self) -> u64 {
         0
     }
-    fn service(&mut self, _: u32) -> MeterServiceOutcome {
-        MeterServiceOutcome::Idle
+    fn take_sample(&mut self) -> Option<ElectricalSample> {
+        None
     }
 }
 
-struct TestClock(Cell<u32>);
+struct StoppedClock;
 
-impl PlugClock for TestClock {
+impl PlugClock for StoppedClock {
     fn now_ms(&mut self) -> u32 {
-        self.0.get()
+        0
     }
 }
 
@@ -133,20 +110,23 @@ fn the_proxy_table_store_is_mandatory() {
             PersistentChildren::new(RamChildTableStore::new()),
             PersistentApsTables::new(RamApsTableStore::new()),
             &POLICY,
-            RouterParts::new(PlugStatus::new(IdleLocal), NoSupervisor, NoDiagnostics),
+            RouterParts::new(
+                PlugStatus::new(IdleLocal(ControlService::new(ProtectionConfig::DEFAULT, 0))),
+                NoSupervisor,
+                NoDiagnostics,
+            ),
         )
         .unwrap();
         if attach_store {
             router.set_green_power_store(&mut proxy_table);
         }
-        let controller =
-            PlugController::new(PlugSettings::default(), ProtectionConfig::DEFAULT, 30);
         let mut app = PlugRouterApp::new(
             router,
-            controller,
+            PlugSettings::default(),
             IdleMeter,
             RamNvStorage::new(),
-            TestClock(Cell::new(0)),
+            StoppedClock,
+            StartupCause::PowerOn,
         )
         .unwrap();
         let expected = if attach_store {

@@ -4,14 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Host-testable smart-plug controller: relay/button/LED policy, protection, and command reconciliation over zigbee-plug-profile"
+description = "Host-testable control service of a smart plug: button, LED, relay protection, and watchdog policy"
 
 [dependencies]
 zigbee-plug-core.workspace = true
-zigbee-plug-profile.workspace = true
-
-[dev-dependencies]
-zigbee-runtime.workspace = true
 
 [lints]
 workspace = true

@@ -17,6 +17,7 @@ pub const PRODUCT: ProductProfile = ProductProfile {
         image_type: 0xD3A3,
     }),
     evidence: Evidence::Documented,
+    disabled: None,
 };
 
 const _: () = assert!(PRODUCT.validate().is_ok());

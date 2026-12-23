@@ -17,6 +17,7 @@ pub const PRODUCT: ProductProfile = ProductProfile {
         image_type: 0xD3A3,
     }),
     evidence: Evidence::Documented,
+    disabled: Some("no unit available: pin map and flash are assumed from the sibling products"),
 };
 
 const _: () = assert!(PRODUCT.validate().is_ok());

@@ -31,7 +31,7 @@ tlsr8258_plug::app::build_device=5888
 --frame-allow
 tlsr8258_plug::app::build_profile=6400
 
-# Worst SVC path through any matching function, over all six products, rounded
+# Worst SVC path through any matching function, over all products, rounded
 # up to the next 256 B. A regression fails the build.
 --chain-budget
 bootstrap=^tlsr8258_plug::app::(build_device|build_profile|build_app)$=11264
@@ -78,10 +78,6 @@ factory-reset-leave=(factory_reset|nlme_leave|handle_mgmt_leave_req|complete_pen
 ^<zigbee_runtime::zcl_dispatch::LocalZclCtx<\.\.>>::with_cluster(_mut|_for_direction)?::<.*<\.\.>::dispatch_inner::\{closure#\d+\}>$
 --allow-unresolved
 ^tlsr8258_hal::flash::ensure_safe_flash$
-# The board's three GPIO functions (set_relay, set_led, button_pressed), called
-# through plain function pointers: leaf register accesses.
---allow-unresolved
-^tlsr8258_plug::local_control::(enter_fault|force_relay_off_sync|handle_timer_irq|init)$
 --allow-unresolved
 ^zigbee_aps::apsde::aps_decrypt_incoming::<zigbee_mac::soft_mac::SoftMacCore<\.\.>>$
 --allow-unresolved

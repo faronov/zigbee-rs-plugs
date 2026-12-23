@@ -1,52 +1,50 @@
-//! Watchdog feeding policy.
+//! When the control interrupt may feed the hardware watchdog.
 //!
-//! A hardware watchdog only protects the load if it is fed by the code that
-//! protects the load. The platform's periodic control interrupt feeds it, and
-//! only while the main loop keeps completing safety passes: one meter service
-//! followed by the protection evaluation and the relay reconciliation.
-//!
-//! The two failures this separates:
-//!
-//! - the interrupt stops: nothing feeds the watchdog, the chip resets, and the
-//!   relay loses its drive;
-//! - the main loop stops: the interrupt's meter deadline opens the relay
-//!   within seconds, and [`SafetyHeartbeat`] stops the feeding once the pass
-//!   is overdue, so the plug restarts instead of staying dead.
+//! The interrupt enforces the protection itself, right before it asks
+//! [`MainLoopHeartbeat`]. If the interrupt stops, nothing feeds the watchdog,
+//! the chip resets, and the relay loses its drive. This type covers the other
+//! half: a main loop that no longer runs leaves a protected plug that no
+//! longer obeys the network, so it is restarted as well.
 
-/// Longest accepted gap between two safety passes.
+/// Longest accepted silence of the main loop with the relay open.
 ///
-/// Network Steering, rejoin and scans block the main loop for tens of
-/// seconds. The relay is already open by then (the meter deadline is far
-/// shorter), so this bound only has to be longer than any of them.
-pub const MAX_SAFETY_PASS_GAP_MS: u32 = 180_000;
+/// Network Steering, joining and rejoining block it for tens of seconds.
+pub const MAX_SILENCE_RELAY_OPEN_MS: u32 = 180_000;
+/// The same with the relay closed: a powered load should be back in remote
+/// reach sooner. One join attempt may take two channel scans (4.5 s), about
+/// 6 s for every parent that never sends the network key, and 32 s of
+/// `Device_annce` retries, so a minute would reset a healthy plug.
+pub const MAX_SILENCE_RELAY_CLOSED_MS: u32 = 120_000;
 
-/// Whether the control interrupt may feed the hardware watchdog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SafetyHeartbeat {
+pub struct MainLoopHeartbeat {
     last_pass_ms: u32,
-    max_gap_ms: u32,
     expired: bool,
 }
 
-impl SafetyHeartbeat {
-    pub const fn new(now_ms: u32, max_gap_ms: u32) -> Self {
+impl MainLoopHeartbeat {
+    pub const fn new(now_ms: u32) -> Self {
         Self {
             last_pass_ms: now_ms,
-            max_gap_ms,
             expired: false,
         }
     }
 
-    /// One service of the control interrupt. `pass_completed` reports whether
-    /// the main loop completed a safety pass since the previous call.
-    ///
-    /// Expiry is final: a late pass must not revive a loop that already
-    /// missed its bound.
-    pub fn may_feed(&mut self, now_ms: u32, pass_completed: bool) -> bool {
-        if now_ms.wrapping_sub(self.last_pass_ms) >= self.max_gap_ms {
+    /// The main loop completed a pass.
+    pub const fn note(&mut self, now_ms: u32) {
+        self.last_pass_ms = now_ms;
+    }
+
+    /// Whether to feed the watchdog now. Expiry is final: a late pass must not
+    /// revive a loop that already missed its bound.
+    pub const fn may_feed(&mut self, now_ms: u32, relay_on: bool) -> bool {
+        let limit_ms = if relay_on {
+            MAX_SILENCE_RELAY_CLOSED_MS
+        } else {
+            MAX_SILENCE_RELAY_OPEN_MS
+        };
+        if now_ms.wrapping_sub(self.last_pass_ms) >= limit_ms {
             self.expired = true;
-        } else if pass_completed {
-            self.last_pass_ms = now_ms;
         }
         !self.expired
     }
@@ -57,25 +55,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn feeding_needs_recurring_safety_passes() {
-        let mut heartbeat = SafetyHeartbeat::new(0, 1_000);
-        assert!(heartbeat.may_feed(999, true));
-        assert!(heartbeat.may_feed(1_998, false));
-        assert!(!heartbeat.may_feed(1_999, false));
+    fn a_closed_relay_shortens_the_accepted_silence() {
+        let mut heartbeat = MainLoopHeartbeat::new(0);
+        assert!(heartbeat.may_feed(MAX_SILENCE_RELAY_CLOSED_MS - 1, true));
+        assert!(heartbeat.may_feed(MAX_SILENCE_RELAY_OPEN_MS - 1, false));
+        assert!(!heartbeat.may_feed(MAX_SILENCE_RELAY_OPEN_MS, false));
+
+        let mut heartbeat = MainLoopHeartbeat::new(0);
+        assert!(!heartbeat.may_feed(MAX_SILENCE_RELAY_CLOSED_MS, true));
     }
 
     #[test]
     fn a_late_pass_does_not_revive_an_expired_loop() {
-        let mut heartbeat = SafetyHeartbeat::new(0, 1_000);
-        assert!(!heartbeat.may_feed(1_000, true));
-        assert!(!heartbeat.may_feed(1_001, true));
+        let mut heartbeat = MainLoopHeartbeat::new(0);
+        assert!(!heartbeat.may_feed(MAX_SILENCE_RELAY_OPEN_MS, false));
+        heartbeat.note(MAX_SILENCE_RELAY_OPEN_MS);
+        assert!(!heartbeat.may_feed(MAX_SILENCE_RELAY_OPEN_MS + 1, false));
     }
 
     #[test]
-    fn the_gap_survives_a_clock_wrap() {
-        let mut heartbeat = SafetyHeartbeat::new(u32::MAX - 100, 1_000);
-        assert!(heartbeat.may_feed(100, true));
-        assert!(heartbeat.may_feed(1_099, false));
-        assert!(!heartbeat.may_feed(1_100, false));
+    fn the_silence_survives_a_clock_wrap() {
+        let mut heartbeat = MainLoopHeartbeat::new(u32::MAX - 100);
+        assert!(heartbeat.may_feed(MAX_SILENCE_RELAY_CLOSED_MS - 200, true));
+        assert!(!heartbeat.may_feed(MAX_SILENCE_RELAY_CLOSED_MS, true));
     }
 }

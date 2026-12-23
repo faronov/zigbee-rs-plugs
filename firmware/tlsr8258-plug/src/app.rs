@@ -1,8 +1,8 @@
-//! TLSR8258 composition shared by all six plug products.
+//! TLSR8258 composition shared by the plug products.
 //!
-//! The selected product names its board, flash layout and protection limits;
-//! the selected meter module builds the fitted meter. The network,
-//! relay/protection, metering, reset, and checkpoint lifecycle is owned by
+//! The selected product names its board, flash layout and protection limits.
+//! Relay, metering and protection run in [`crate::local_control`]; the
+//! network, reset and checkpoint lifecycle is owned by
 //! [`plug_router_app::PlugRouterApp`].
 //!
 //! Every object that lives until reset is moved into linker-accounted `.bss`
@@ -20,8 +20,7 @@ use router_app::{
 use tlsr8258_hal::gpio;
 use tlsr8258_hal::root::RootSlot;
 use zigbee_mac::telink::TelinkRouterMac;
-use zigbee_plug_controller::PlugController;
-use zigbee_plug_core::PlugSettings;
+use zigbee_plug_core::{PlugSettings, StartupCause};
 use zigbee_plug_profile::ZigbeePlug;
 use zigbee_plug_storage::flash::{self as storage, ApplicationNv, ChildStore, SecurityStore};
 use zigbee_plug_storage::{
@@ -35,14 +34,13 @@ use zigbee_runtime::profile::{ApplicationProfile, DeviceProfile, SmartPlugReport
 use zigbee_runtime::role::Router;
 use zigbee_zcl::clusters::basic::PowerSource;
 
-use crate::local_control;
-use crate::meter_task::{self, FittedMeter};
-use crate::plug_platform::{TlsrClock, TlsrLocalControl};
+use crate::local_control::{self, TlsrLocalControl};
+use crate::meter::{self, Bl0942Meter};
+use crate::plug_platform::TlsrClock;
 use crate::product::{self, board};
 use crate::router_support;
 
 const ENDPOINT: u8 = 1;
-const BUTTON_DEBOUNCE_MS: u32 = 30;
 static ROUTER_POLICY: RouterPolicy = RouterPolicy::DEFAULT;
 
 type Device = ZigbeeDevice<TelinkRouterMac, Router>;
@@ -56,7 +54,7 @@ type PlugApp = PlugRouterApp<
     TlsrLocalControl,
     NoSupervisor,
     NoDiagnostics,
-    FittedMeter,
+    Bl0942Meter,
     ApplicationNv,
     TlsrClock,
 >;
@@ -149,13 +147,15 @@ fn build_device(
 
 /// Build the plug application into its slot. Out of line like
 /// [`build_device`], so its by-value moves never coexist with that frame.
+///
+/// The control interrupt runs already, so every failure here ends in
+/// [`local_control::enter_fault`].
 #[inline(never)]
 fn build_app(
     node: PlugNode,
     children: ChildTablePartition,
     app_nv: AppNvPartition,
-    meter: FittedMeter,
-    outputs: &StartupOutputs,
+    cause: StartupCause,
 ) -> &'static mut PlugApp {
     let layout = product::PRODUCT.flash;
     let Ok(router) = ParentRouterApp::new(
@@ -168,19 +168,22 @@ fn build_app(
             NoDiagnostics,
         ),
     ) else {
-        outputs.fail()
+        local_control::enter_fault()
     };
-    let Ok(app_nv) = storage::application_nv(app_nv, layout) else {
-        outputs.fail()
+    let (Ok(app_nv), Some(meter)) = (storage::application_nv(app_nv, layout), Bl0942Meter::new())
+    else {
+        local_control::enter_fault()
     };
-    let controller = PlugController::new(
+    match PlugRouterApp::new(
+        router,
         PlugSettings::default(),
-        product::PROTECTION_CONFIG,
-        BUTTON_DEBOUNCE_MS,
-    );
-    match PlugRouterApp::new(router, controller, meter, app_nv, TlsrClock::new()) {
+        meter,
+        app_nv,
+        TlsrClock::new(),
+        cause,
+    ) {
         Ok(app) => place(&APP_SLOT, app),
-        Err(_) => outputs.fail(),
+        Err(_) => local_control::enter_fault(),
     }
 }
 
@@ -217,7 +220,6 @@ fn init() -> Pin<&'static mut impl Future> {
         metering,
         flash,
         aes,
-        #[cfg(feature = "meter-bl0942")]
         uart,
         adc,
         flash_voltage_pin,
@@ -241,6 +243,15 @@ fn init() -> Pin<&'static mut impl Future> {
     // Hardware AES is installed before any key material is touched below.
     let device = build_device(ieee_address, aes, &outputs, profile);
 
+    let Some(uart) = meter::metering_uart(metering, uart) else {
+        outputs.fail()
+    };
+    // Metering, button and watchdog run from here on, before storage and the
+    // network can block. The radio driver exists already, as they require.
+    let cause = local_control::startup_cause();
+    let StartupOutputs { relay, led } = outputs;
+    local_control::init(relay, led, button, uart);
+
     let Partitions {
         children,
         app_nv,
@@ -252,33 +263,15 @@ fn init() -> Pin<&'static mut impl Future> {
         .reset_security_state_if_identity_changed(security, ieee_address)
         .is_err()
     {
-        outputs.fail()
+        local_control::enter_fault()
     }
-
-    #[cfg(feature = "meter-bl0942")]
-    let meter = meter_task::fitted_meter(metering, uart);
-    #[cfg(feature = "meter-bl0937")]
-    let meter = meter_task::fitted_meter(metering);
-    let Some(meter) = meter else { outputs.fail() };
     let app = build_app(
         ZigbeeNode::new(device, security, profile),
         children,
         app_nv,
-        meter,
-        &outputs,
+        cause,
     );
-
-    let startup = app.startup_outputs();
-    let StartupOutputs { relay, led } = outputs;
-    local_control::init(
-        relay,
-        led,
-        button,
-        board::set_relay,
-        board::set_led,
-        board::button_pressed,
-        startup.relay_on,
-    );
+    local_control::start_marking();
 
     let future = place(&FUTURE_SLOT, drive(app));
     // SAFETY: `future` is the only reference into `FUTURE_SLOT`, which is

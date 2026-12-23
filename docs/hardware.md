@@ -68,14 +68,19 @@ or long-duration run has been measured by this repository.
 
 ## TLSR8258 product matrix
 
-| Product feature | Manufacturer/model | Board | Meter | Flash | Evidence in product crate |
+| Product | Manufacturer/model | Board | Meter | Flash | Image |
 |---|---|---|---|---:|---|
-| `tz3000-gjnozsaz-1m` | `_TZ3000_gjnozsaz` / `TS011F` | TS011F PC2 | BL0942 UART | 1 MiB | documented |
-| `tz3000-gjnozsaz-512k` | `_TZ3000_gjnozsaz` / `TS011F` | TS011F PC2 | BL0942 UART | 512 KiB | experimental |
-| `tz3000-w0qqde0g` | `_TZ3000_w0qqde0g` / `TS011F` | TS011F PC2 | BL0942 UART | 1 MiB | documented |
-| `tz3000-zloso4jk` | `_TZ3000_zloso4jk` / `TS011F` | TS011F PC2 | BL0942 UART | 1 MiB | documented |
-| `legacy-bl0937-pd6` | unknown / `TS011F` | legacy PD6 | BL0937 pulse | 1 MiB | pin map only |
-| `zbeacon-ts011f-512k` | `Zbeacon` / `TS011F` | Zbeacon PD2 | BL0937 pulse | 512 KiB | pin map only |
+| `tz3000-w0qqde0g` | `_TZ3000_w0qqde0g` / `TS011F` | TS011F PC2 | BL0942 UART | 1 MiB | built |
+| `tz3000-gjnozsaz-1m` | `_TZ3000_gjnozsaz` / `TS011F` | TS011F PC2 | BL0942 UART | 1 MiB | built |
+| `tz3000-gjnozsaz-512k` | `_TZ3000_gjnozsaz` / `TS011F` | TS011F PC2 | BL0942 UART | 512 KiB | **disabled**: CoolKit unit with a TLSR8656, compatibility unproven |
+| `tz3000-zloso4jk` | `_TZ3000_zloso4jk` / `TS011F` | TS011F PC2 | BL0942 UART | 1 MiB | **disabled**: no unit, pin map and flash only assumed |
+| `legacy-bl0937-pd6` | unknown / `TS011F` | legacy PD6 | BL0937 pulse | 1 MiB | **disabled**: pulse capture loses edges; energy about 555 times too high |
+| `zbeacon-ts011f-512k` | `Zbeacon` / `TS011F` | Zbeacon PD2 | BL0937 pulse | 512 KiB | **disabled**: pulse capture loses edges; the security journal would overwrite the stock calibration at `0x74208` |
+
+A disabled product keeps its crate, so what is known about it is not lost, but
+the firmware has no feature for it. The BL0937 products need counters that
+cannot lose pulses: up to 84 edges arrive in 20 ms, and the capture queue holds
+16.
 
 The BL0942 pin map, active levels, UART settings and stock OTA identity were
 checked on 2026-12-23 against a static study of the stock Tuya firmware, its
@@ -83,10 +88,10 @@ plaintext pin configuration in public 1 MiB dumps, and an independent
 open-source firmware. All agree. No unit was opened.
 
 The 512 KiB `_TZ3000_gjnozsaz` is a different product inside: CoolKit firmware
-(manufacturer code `0x1286`) on a TLSR8656. That chip belongs to the same
-family as the TLSR8258, with 64 KiB SRAM and IEEE 802.15.4, so the target is
-valid. It can only ever be programmed by wire: sending it a 1 MiB image over
-the air is reported to destroy it.
+(manufacturer code `0x1286`) on a TLSR8656. Its datasheet describes a similar
+chip with 64 KiB SRAM and IEEE 802.15.4, but nothing here has been run or
+compared on one, so **it is not supported**. Sending it a 1 MiB image over the
+air is reported to destroy it.
 
 `_TZ3000_t9jmxn53` is **not** a TLSR8258 product. The little public data points
 to a Silicon Labs chip. Do not use any image from this repository on it.
@@ -141,8 +146,8 @@ field is `0x2DD64` (187,748 bytes), ending at the last non-erased stock byte.
 The dump is not published because it contains live Zigbee identity/security
 state.
 
-The current build is 307,956 bytes and ends before the first journal at
-`0x6C000`. This is a compiler/linker result only.
+An image of about 306 KB would end before the first journal at `0x6C000`, but
+the journals themselves do not fit this device, see the matrix above.
 
 Relevant stock regions and replacement consequences:
 
@@ -204,8 +209,8 @@ On 512 KiB products, factory/read-only data is
 | `0xF9000` | per-device record, purpose unknown |
 | `0xFB000` | factory identity and credentials; never publish |
 
-All six products compile, link, pass the post-link layout and role/AES symbol
-gates, and fit below `0x6C000`. None has been exercised against a physical
+Both built products link, pass the post-link layout, stack and role/AES symbol
+gates, and end below `0x6C000`. Neither has been exercised against a physical
 TLSR8258 plug, flash chip, relay, button, meter, or PC5 voltage-sense node.
 See the [firmware README](../firmware/tlsr8258-plug/README.md) for the exact
 commands and current size table.

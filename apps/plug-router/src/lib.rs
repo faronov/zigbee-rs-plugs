@@ -25,16 +25,13 @@ mod status;
 
 #[cfg(feature = "router")]
 pub use app::PlugRouterApp;
-pub use app::{
-    AlwaysOnEndDevicePlugApp, CommissioningRequestOutcome, PlugRouterError, PlugStepOutcome,
-};
-pub use capabilities::{LocalControl, LocalRelaySelection, PlugClock, RelayCommand};
+pub use app::{AlwaysOnEndDevicePlugApp, PlugRouterError, PlugStepOutcome};
+pub use capabilities::{LocalControl, PlugClock};
 #[cfg(feature = "green-power")]
 pub use green_power::declare_green_power_endpoint;
-pub use meter::{
-    MeterFault, MeterHealthPolicy, MeterSafetyState, MeterService, MeterServiceOutcome,
-};
+pub use meter::MeterService;
 pub use persistence::{
     APP_STATE_CHECKPOINT_INTERVAL_MS, AppStateCheckpoint, AppStateRestore, CheckpointOutcome,
+    MAX_WATCHDOG_RESETS, NORMAL_RUNNING_MS, PlugState,
 };
 pub use status::{PlugStatus, network_status_for_router};
