@@ -6,7 +6,8 @@ The proof composition targets exactly:
 
 - radio board: `BRD4181A`;
 - main board: `BRD4001A`;
-- MCU: `EFR32MG21A020F512IM32`;
+- MCU: `EFR32MG21A010F1024IM32` (1 MiB flash, 96 KiB RAM). The proof confines
+  itself to the lower 512 KiB and 64 KiB;
 - role: receiver-on-when-idle `EndDevice`, always on and non-routing;
 - firmware target: `thumbv8m.main-none-eabihf`.
 
@@ -14,16 +15,16 @@ The source and post-link verifier enforce this proof wiring:
 
 | Resource | Pin/source | Code-defined behavior |
 |---|---|---|
-| User button | PD2, built-in BTN0 | Active low. Configured as input with `Pull::None` because the BRD4001A supplies the bias. Sampled every 10 ms; 30 ms debounce; short press clears a latched trip, toggles the logical relay while joined, or requests Network Steering while not joined; four-second hold requests factory reset and re-steering. |
+| User button | PD2, built-in BTN0 | Active low. Configured as input with `Pull::None` because the BRD4001A supplies the bias. Sampled every 10 ms; 30 ms debounce; short press clears a latched trip, toggles the logical relay while commissioned, or requests Network Steering while factory-new; four-second hold requests factory reset and re-steering. |
 | Status LED | PB0, built-in LED0 | Active high push-pull. Off initially; then follows the shared network/relay/fault LED policy. |
 | Relay proof output | PC3, WSTK expansion header pin 10 (`EXP10`) | Active high push-pull. The latch is cleared before output mode is enabled. This is only a low-voltage logic proof point; no mains interface is defined. |
 | Clock | HFXO | Configured for 38.4 MHz with CTUNE 133. SysTick supplies the 1 kHz local service and a 1 MHz Embassy time base. |
 | Storage | Internal MSC flash token | Split once into product-owned application and security partitions. There is no child partition. |
 
-`Efr32s2Mac` is constructed by the firmware after board setup. The proof image
-uses `DeviceType::EndDevice`, `PowerMode::AlwaysOn`, and
-`AlwaysOnEndDeviceApp` because this MAC does not implement
-`ParentMacDriver`. Its dependency graph excludes `zigbee-runtime/router`.
+The firmware builds the core's pure-Rust `Efr32s2RadioPhy` and
+`Efr32s2SoftMac` from the board's radio token. The proof image uses
+`DeviceType::EndDevice`, `PowerMode::AlwaysOn`, and `AlwaysOnEndDeviceApp`. Its
+dependency graph excludes `zigbee-runtime/router`.
 
 The current product also deliberately uses:
 
@@ -37,11 +38,11 @@ The locked release build and verifier currently report:
 
 | Measurement | Value |
 |---|---:|
-| Flash payload / linked span | 198,092 B / 198,096 B |
+| Flash payload / linked span | 226,448 B / 226,452 B |
 | Application region | 475,136 B (`0x4000..0x78000`) |
-| Flash headroom before application journal | 279,232 B |
-| Static RAM (`data+bss`) | 18,576 B |
-| Static RAM headroom before accounting for stack | 46,964 B |
+| Flash headroom before application journal | 248,684 B |
+| Static RAM (`data+bss`) | 21,324 B |
+| Static RAM headroom before accounting for stack | 44,212 B |
 
 This is build proof, not lab proof. No BRD4181A GPIO waveform, internal-flash
 write, radio packet, association, Zigbee report, reset sequence, current draw,
@@ -75,6 +76,20 @@ or long-duration run has been measured by this repository.
 | `tz3000-zloso4jk` | `_TZ3000_zloso4jk` / `TS011F` | TS011F PC2 | BL0942 UART | 1 MiB | documented |
 | `legacy-bl0937-pd6` | unknown / `TS011F` | legacy PD6 | BL0937 pulse | 1 MiB | pin map only |
 | `zbeacon-ts011f-512k` | `Zbeacon` / `TS011F` | Zbeacon PD2 | BL0937 pulse | 512 KiB | pin map only |
+
+The BL0942 pin map, active levels, UART settings and stock OTA identity were
+checked on 2026-12-23 against a static study of the stock Tuya firmware, its
+plaintext pin configuration in public 1 MiB dumps, and an independent
+open-source firmware. All agree. No unit was opened.
+
+The 512 KiB `_TZ3000_gjnozsaz` is a different product inside: CoolKit firmware
+(manufacturer code `0x1286`) on a TLSR8656. That chip belongs to the same
+family as the TLSR8258, with 64 KiB SRAM and IEEE 802.15.4, so the target is
+valid. It can only ever be programmed by wire: sending it a 1 MiB image over
+the air is reported to destroy it.
+
+`_TZ3000_t9jmxn53` is **not** a TLSR8258 product. The little public data points
+to a Silicon Labs chip. Do not use any image from this repository on it.
 
 The model and manufacturer fields do not prove the fitted PCB or flash
 geometry. `_TZ3000_gjnozsaz` is deliberately split into separate 512 KiB and
@@ -126,10 +141,8 @@ field is `0x2DD64` (187,748 bytes), ending at the last non-erased stock byte.
 The dump is not published because it contains live Zigbee identity/security
 state.
 
-The current cross-platform build is 373,820 bytes, ends before the child
-journal at `0x70000`, leaves 84,932 bytes of image headroom, and has SHA-256
-`8c4ab1e149de6eec3909cfcff9cbe2b58a90fc5da92f4837e7c45181f447311e`.
-This is a compiler/linker result only.
+The current build is 307,956 bytes and ends before the first journal at
+`0x6C000`. This is a compiler/linker result only.
 
 Relevant stock regions and replacement consequences:
 
@@ -137,6 +150,7 @@ Relevant stock regions and replacement consequences:
 |---|---|---|
 | `0x34000..0x3D000` | Zigbee network/security/table NV | Overlapped by the larger Rust image; stock network state cannot be resumed |
 | `0x40000..0x74000` | erased OTA staging bank | Partly consumed by the Rust image and by child/app journals; not an available OTA slot |
+| `0x6C000..0x70000` | within the stock staging area | reserved for two Rust journals |
 | `0x70000..0x72000` | within the stock staging area | Rust child-table journal |
 | `0x72000..0x74000` | within the stock staging area | Rust application-state journal |
 | `0x74000..0x76000` | metering calibration/protection configuration | Rust security journal; first Rust commissioning starts a new journal |
@@ -159,10 +173,10 @@ The recovered stock BL0937 values are:
 | Active power | 23.532 | 36 |
 
 The product converts the exact bit patterns into fixed-point scales and uses
-2,353,211 CF pulses/kWh. It configures 75 V undervoltage, 270 V overvoltage,
-20.5 A overcurrent, no invented power threshold, a five-second Rust trip
-delay, and no voltage auto-restart. Metering and protection remain
-hardware-unproven.
+2,353,211 CF pulses/kWh. It configures 75 V undervoltage, 270 V overvoltage, no
+invented power threshold, a five-second Rust trip delay, and no voltage
+auto-restart. The stock record allows 20.5 A; this product trips at 16 A, the
+rating of the plug. Metering and protection remain hardware-unproven.
 
 ## TLSR8258 flash geometry
 
@@ -170,18 +184,28 @@ Every product uses:
 
 | Range | Purpose |
 |---|---|
-| `0x00000..0x70000` | firmware budget |
+| `0x00000..0x6C000` | firmware budget |
+| `0x6C000..0x6E000` | reserved for the APS-table journal |
+| `0x6E000..0x70000` | reserved for the Green Power Proxy Table |
 | `0x70000..0x72000` | child-table journal |
 | `0x72000..0x74000` | application-state journal |
 | `0x74000..0x76000` | security/counter journal |
 
 On 512 KiB products, factory/read-only data is
 `0x76000..0x78000`. On 1 MiB products it is
-`0xFE000..0x100000`; `0x96000..0xFC000` is only a documented, disabled
-candidate region and has no write accessor.
+`0xFE000..0x100000` (ADC calibration at `0xFE0C0`, factory EUI-64 at
+`0xFF000`), and `0xD8000..0xFE000` holds stock records that are never written:
+
+| Stock address | Content |
+|---|---|
+| `0xD8000..0xF7000` | stock network storage |
+| `0xF7000` | bootloader marker |
+| `0xF8000` | pin configuration, plain text with CRC-32 |
+| `0xF9000` | per-device record, purpose unknown |
+| `0xFB000` | factory identity and credentials; never publish |
 
 All six products compile, link, pass the post-link layout and role/AES symbol
-gates, and fit below `0x70000`. None has been exercised against a physical
+gates, and fit below `0x6C000`. None has been exercised against a physical
 TLSR8258 plug, flash chip, relay, button, meter, or PC5 voltage-sense node.
 See the [firmware README](../firmware/tlsr8258-plug/README.md) for the exact
 commands and current size table.

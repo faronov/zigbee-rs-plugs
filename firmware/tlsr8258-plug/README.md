@@ -14,15 +14,16 @@ The firmware modules are composition roots, not separate applications:
 ```text
 selected product identity/layout/storage
   + selected board pins/resources
-  + TelinkMac<Router> and PersistentChildren
+  + TelinkRouterMac and PersistentChildren
   + BL0942 or BL0937 MeterService
   + TlsrLocalControl and TlsrClock
   + plug_router_app::PlugRouterApp
 ```
 
 `PlugRouterApp` owns the common relay/protection, local-control, metering,
-checkpoint, reset, and finite network-step lifecycle. The BL0942 and BL0937
-files only construct their fitted resources. Both use
+checkpoint, reset, and finite network-step lifecycle. `src/app.rs` is the
+one composition root; the BL0942 and BL0937 files only drive their fitted
+meter. All products use
 `router_app::ParentRouterApp`, the typed `zigbee_runtime::role::Router`, and a
 durable child-table journal.
 
@@ -34,10 +35,8 @@ products explicitly enable parent capability.
 ## Required core revision and toolchain
 
 The manifests fetch the core crates from immutable `zigbee-rs` revision
-[`14ba6df7309602cc31a08e97667c732d61b9580d`](https://github.com/faronov/zigbee-rs/tree/14ba6df7309602cc31a08e97667c732d61b9580d);
+[`e44b931d4fe9c3457bf9e17674ed7806c415fc66`](https://github.com/faronov/zigbee-rs/tree/e44b931d4fe9c3457bf9e17674ed7806c415fc66);
 no adjacent checkout is required.
-The public core GitHub Pages book will not include this model until the branch
-is merged and Pages is deployed.
 
 Firmware builds require the modern-tc32
 [`tc32-1.98.1-20261003-31a272`](https://github.com/modern-tc32/rust/releases/tag/tc32-1.98.1-20261003-31a272)
@@ -55,7 +54,8 @@ Install it at the default path:
 ```
 
 or set `TC32_TOOLCHAIN` to another installation root. The helper uses that
-toolchain's `cargo`, `llvm-nm`, and `llvm-objcopy`.
+toolchain's `cargo`, `llvm-nm`, `llvm-objcopy`, and `llvm-objdump`, plus
+`python3` for the static stack gate.
 
 ## Six product features
 
@@ -110,8 +110,10 @@ For compile-only validation, replace `build` with `check`; the other four
 arguments must remain explicit and geometry-correct.
 
 `build` performs a locked release `cargo rustc`, converts the ELF to `.bin`,
-checks the linker/RAM/cache/RF-DMA layout, checks linked role/child/AES
-symbols, and writes `tlsr8258-plug.size.json`. It never flashes hardware.
+checks the linker/RAM/cache/stack/RF-DMA layout, checks linked
+role/child/AES symbols, runs the static stack gate
+(`scripts/tlsr8258-stack-gate.args`) with the pinned core's own tool, and
+writes `tlsr8258-plug.size.json`. It never flashes hardware.
 
 ## Flash partitions and constraints
 
@@ -119,55 +121,97 @@ All six products reserve:
 
 | Range | Purpose |
 |---|---|
-| `0x00000..0x70000` | firmware image budget |
+| `0x00000..0x6C000` | firmware image budget |
+| `0x6C000..0x6E000` | reserved: APS bindings, groups, application link keys |
+| `0x6E000..0x70000` | reserved: Green Power Proxy Table |
 | `0x70000..0x72000` | durable child-table journal |
 | `0x72000..0x74000` | application-state log |
 | `0x74000..0x76000` | credentials and crash-safe frame-counter bounds |
 
-The binary must end **strictly before** `0x70000` (458,752 bytes). The linker
+The binary must end **strictly before** `0x6C000` (442,368 bytes). The linker
 and build helper both enforce that boundary.
 
-On 1 MiB parts, `0x96000..0xFC000` is a documented but disabled candidate
-region. No product storage accessor exists for it. Unlisted gaps and the
-geometry-specific factory regions are not spare application flash.
+On 1 MiB parts, `0xD8000..0xFE000` holds the stock network storage, pin
+configuration and factory credentials. No accessor exists for it. Unlisted
+gaps and the geometry-specific factory regions are not spare application
+flash.
 
-Each board creates one `OnboardFlash` token. The selected product consumes it
-once and constructs three disjoint stores. Product selection therefore owns
-the partition contract; the board owns only the fitted flash resource.
+Each board creates one `OnboardFlash` token. The composition root consumes it
+once and opens disjoint stores over the selected product's layout.
+
+**These images are for a wired installation only.** They link at address 0 and
+replace the stock bootloader.
 
 ## Current measured builds
 
-The following local measurements were regenerated on 2026-10-06 from commit
-`b02b7f5` (zigbee-rs core `14ba6df`) with `tc32-1.98.1-20261003-31a272` and
-LLVM tail merging. Every entry passed the layout check and symbol gate. They
-are build evidence, not stable release identifiers or hardware proof.
+Local measurements of 2026-12-23 with zigbee-rs core `e44b931`,
+`tc32-1.98.1-20261003-31a272` and LLVM tail merging. Every entry passed all
+gates. They are build evidence, not release identifiers or hardware proof.
 
-| Product | Image | Headroom to `0x70000` | RAM code | SHA-256 |
-|---|---:|---:|---:|---|
-| `tz3000-gjnozsaz-1m` | 307,492 B | 151,260 B | 3,620 B | `80118f9f31f894940be043e023ebb9c348e95bd21b408b3e623c8bacc951aed3` |
-| `tz3000-gjnozsaz-512k` | 307,496 B | 151,256 B | 3,624 B | `c9e64d83053be6c58255eeb3478ebdf065097e5179c82abf6f03236d0fc8c541` |
-| `tz3000-w0qqde0g` | 307,492 B | 151,260 B | 3,620 B | `aa434c7fd7b5e8d40532240efa28ce75fc96b4343b64e2c9be14ac18c3ab10a8` |
-| `tz3000-zloso4jk` | 307,492 B | 151,260 B | 3,620 B | `e93d512810a868f1ccd0808e39e617a7901dfc7f8e00b77660c72d315c25510c` |
-| `legacy-bl0937-pd6` | 308,864 B | 149,888 B | 3,804 B | `e8a117d5161582eceeb0c32d54c4135a4a539df178340621be3acd96524c9760` |
-| `zbeacon-ts011f-512k` | 309,040 B | 149,712 B | 3,808 B | `7134861ac1222296d0516ce03ff9083a31a6835a8a5396acfe5f66ff775092a8` |
+| Product | Image | Headroom to `0x6C000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
+|---|---:|---:|---:|---:|---:|
+| `tz3000-gjnozsaz-1m` | 305,752 B | 136,616 B | 3,264 B | 38,468 B | **1,404 B** |
+| `tz3000-gjnozsaz-512k` | 305,752 B | 136,616 B | 3,268 B | 38,468 B | **1,404 B** |
+| `tz3000-w0qqde0g` | 305,748 B | 136,620 B | 3,264 B | 38,468 B | **1,404 B** |
+| `tz3000-zloso4jk` | 305,748 B | 136,620 B | 3,264 B | 38,468 B | **1,404 B** |
+| `legacy-bl0937-pd6` | 307,692 B | 134,676 B | 3,268 B | 38,620 B | **1,252 B** |
+| `zbeacon-ts011f-512k` | 307,956 B | 134,412 B | 3,272 B | 38,620 B | **1,252 B** |
 
-For comparison, the previous core pin `1d7df8f` built with the retired
-`tc32-stage2-tc32-45` toolchain produced 371,400 B for `tz3000-gjnozsaz-1m`;
-the current core no longer fits below `0x70000` with that toolchain.
+Static RAM counts from `0x840000` and includes the RAM code, the 2,304 B
+instruction cache, all long-lived objects and the radio DMA buffers. Above it
+follow the mandatory 4 KiB gap, the 64 B guard, the 20 KiB stack and the 1 KiB
+interrupt stack.
 
-Use the generated `*.size.json` from a particular build as the source of
+With the previous core pin `14ba6df` the images were 307,492 to 309,040 B.
+They reserved a 16 KiB stack without a gap, a guard or a stack gate, and kept
+the application and its root future on that stack.
+
+The generated `*.size.json` of a build, with its SHA-256, is the source of
 truth for that artifact.
+
+## RAM budget and Green Power
+
+RAM is the tight resource, not flash. All images keep the core's full router
+tables: 32 neighbours including children, 32 routes, 8 held frames for
+sleepy children.
+
+Green Power (Proxy Basic on endpoint 242) is implemented and host-tested in
+`plug-router-app/green-power`, but **does not fit at this core revision**:
+
+| Configuration (full router tables) | BL0942 | BL0937 |
+|---|---:|---:|
+| as shipped, no Green Power | 1,404 B left | 1,252 B left |
+| with Green Power | 956 B short | 1,108 B short |
+| with Green Power and durable bindings | 2,540 B short | 2,692 B short |
+
+The image itself would grow to about 331 KB, which fits.
+
+Making room by shrinking the router would cost, per product:
+
+| Saving | Costs |
+|---|---|
+| 40 B | one of 32 neighbour/child entries |
+| 18 B | one of 32 routes, with its bookkeeping |
+| 144 B | one of 8 frames held for sleepy children |
+
+Green Power alone would therefore cost 24 to 28 of the 32 neighbour entries.
+That is not worth it, and the stack, the guard and the 4 KiB gap are safety
+margins. The room has to come from tables that hold nothing on a plug, in the
+core: endpoint tables sized for eight endpoints, and journals that keep a
+second copy of live tables. With both changed, Green Power and
+durable bindings fit with 692 B (BL0942) and 540 B (BL0937) left, measured
+against pending core changes.
 
 ## Button behavior
 
 | Gesture (30 ms debounce) | Plug state | Action |
 |---|---|---|
 | short press | protection or meter trip latched | clear the trip; power returns only after a fresh safe meter sample |
-| short press | joined | toggle the relay; the change is copied into ZCL OnOff and reported |
-| short press | not joined | request Network Steering; the LED starts blinking |
+| short press | commissioned, also while the network is unreachable | toggle the relay; the change is copied into ZCL OnOff and reported |
+| short press | factory-new | request Network Steering; the LED starts blinking |
 | hold for 4 s | any | relay Off, factory reset, then immediate Network Steering |
 
-Network state at power-up and after a Leave follows zigbee-rs `14ba6df`:
+Network state at power-up and after a Leave follows zigbee-rs `e44b931`:
 
 - a never-commissioned plug starts steering by itself on power-up;
 - a commissioned plug resumes its network and does not steer;
@@ -221,6 +265,12 @@ The linked-image gate proves that every product image contains:
 - typed `zigbee_runtime::role::Router`;
 - the parent/child-serving path and `ChildTableJournal`.
 
+`scripts/tlsr8258-firmware.sh` also fails the build if the SRAM-resident flash
+routines call into flash, if less than 4 KiB separates static RAM from the
+stack guard, or if a statically analyzed call chain outgrows its budget. The
+worst chain is 13,944 B of the 20,480 B stack. This is a static bound; no
+stack-paint measurement exists.
+
 It proves that the image omits:
 
 - RustCrypto software AES;
@@ -242,10 +292,14 @@ These are still open hardware gates for every product:
 4. prove BL0942 UART or BL0937 capture/calibration against a known load;
 5. capture commissioning, parent/child service, ZDO interview, commands, and
    reporting;
-6. power-cycle through application, child, and security journal writes and
+6. prove the watchdog: a stopped main loop and a stopped service interrupt
+   must both end with the relay off and a restart;
+7. measure the radio's ACK turnaround with the 10 ms control interrupt and
+   pulse capture running from flash, and paint the stack;
+8. power-cycle through application, child, and security journal writes and
    rollover without counter reuse;
-7. test fault/reset/brownout behavior without a mains load first;
-8. keep OTA disabled until each product has verified image identity, staging,
+9. test fault/reset/brownout behavior without a mains load first;
+10. keep OTA disabled until each product has verified image identity, staging,
    verification, activation, rollback, and persistence-retention policy.
 
 `.github/workflows/build-tc32.yml` runs the six-command matrix and uploads

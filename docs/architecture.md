@@ -1,7 +1,7 @@
 # Cross-platform plug architecture
 
-This branch moves the smart-plug lifecycle out of platform firmware and into a
-shared, statically composed application model.
+The smart-plug lifecycle lives in a shared, statically composed application
+model, not in platform firmware.
 
 The dependency direction is:
 
@@ -44,10 +44,10 @@ storage journals, application policy/profile selection, calibration, and role
 limits. A product may select a reusable shared profile without copying it.
 For example:
 
-- each TLSR8258 product crate selects one `FlashLayout`, one board, and opens
-  the child/application/security stores over that layout; the composition root
-  instantiates the shared `ZigbeePlug` profile, while product-specific
-  calibration/protection comes from the product when present;
+- each TLSR8258 product crate names one `FlashLayout`, one board, its
+  protection limits and, for BL0937, its calibration; the composition root
+  opens the shared journals over that layout and instantiates the shared
+  `ZigbeePlug` profile;
 - `plug-efr32-proof-product` owns the proof identity, always-on End Device
   policy, synthetic development meter, application/security journals, and
   `products/plug-efr32-proof/link/memory.x`.
@@ -91,7 +91,7 @@ Their only difference is the statically selected network frontend.
 ### `PlugRouterApp`
 
 `PlugRouterApp` wraps
-[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/14ba6df7309602cc31a08e97667c732d61b9580d/apps/router/src/app.rs).
+[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/e44b931d4fe9c3457bf9e17674ed7806c415fc66/apps/router/src/app.rs).
 It requires:
 
 - a `ParentMacDriver`;
@@ -104,14 +104,14 @@ before parent service begins. All six TLSR8258 products use this composition.
 ### `AlwaysOnEndDevicePlugApp`
 
 `AlwaysOnEndDevicePlugApp` wraps
-[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/14ba6df7309602cc31a08e97667c732d61b9580d/apps/router/src/app.rs).
+[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/e44b931d4fe9c3457bf9e17674ed7806c415fc66/apps/router/src/app.rs).
 It needs only `MacDriver`, and its role is statically
 `zigbee_runtime::role::EndDevice`.
 
 This is a receiver-on-when-idle, mains-powered leaf. It joins and rejoins
 through a parent but neither routes nor admits children. The EFR32 proof uses
-it because `Efr32s2Mac` does not implement `ParentMacDriver`, avoiding the
-previous non-conformant Router claim. Its manifests also leave the
+it. The core now also has a parent MAC for this chip family
+(`Efr32s2RouterMac`), which the proof does not adopt. Its manifests leave the
 `zigbee-runtime/router` feature disabled, so route, parent, and child-table
 capacities are absent rather than merely unused. The product allocates no
 child journal.
@@ -127,7 +127,8 @@ The private core is the single implementation of:
 - startup relay interlock until the first safe electrical sample;
 - fail-closed meter-health latching for dropped/reset/stale input;
 - the mandatory 100 ms On/Off tick;
-- one bounded, nonblocking meter service per application step;
+- one bounded, nonblocking meter service per application step, reported as a
+  safety pass that the platform's watchdog feeding depends on;
 - electrical-sample delivery to the protection engine;
 - relay-change or 60-second application-state checkpoints;
 - network-status-to-LED mapping;
@@ -137,8 +138,8 @@ The private core is the single implementation of:
   state and the parent child journal are cleared;
 - interrupt-owned sticky relay inhibits for long-press and meter deadlines
   while Zigbee futures are awaiting;
-- network-aware short-press handling: the main loop publishes the joined
-  state to the platform button service and resolves its commissioning
+- network-aware short-press handling: the main loop publishes the network
+  membership to the platform button service and resolves its commissioning
   requests (see [Button and commissioning](#button-and-commissioning)).
 
 The finite `step()` sequence is intentionally observable and host-tested.
@@ -149,8 +150,8 @@ not own ZCL or network state.
 
 ### TLSR8258 parent plugs
 
-`firmware/tlsr8258-plug` selects exactly one of six product features. Its two
-family composition modules differ only in fitted meter construction:
+`firmware/tlsr8258-plug` selects exactly one of six product features. All
+share one composition (`src/app.rs`); only the fitted meter differs:
 
 - BL0942 products construct PB1/PB7 UART metering;
 - BL0937 products construct the appropriate pulse-capture pins and product
@@ -158,15 +159,16 @@ family composition modules differ only in fitted meter construction:
 
 Both build `ParentRouterApp + PersistentChildren + PlugRouterApp`. Timer0
 provides the application clock; Timer1 provides the independent 10 ms
-button/relay/LED and relative meter-watchdog service. The product owns
-identity, layout, and three stores.
+button/relay/LED, meter-deadline and hardware-watchdog service. Every object
+that lives until reset (device, stores, application, root future) sits in
+static RAM the linker accounts for, not on the stack.
 
 ### EFR32MG21 BRD4181A relay proof
 
 `firmware/plug-efr32-proof` builds:
 
 ```text
-Efr32s2Mac
+Efr32s2SoftMac
   + ZigbeeDevice<_, EndDevice>
   + AlwaysOnEndDeviceApp
   + AlwaysOnEndDevicePlugApp
@@ -189,7 +191,9 @@ Both 512 KiB and 1 MiB layouts use the same protected low-flash boundaries:
 
 | Range | Owner | Purpose |
 |---|---|---|
-| `0x00000..0x70000` | Product firmware image | Image must end **strictly before** `0x70000` |
+| `0x00000..0x6C000` | Product firmware image | Image must end **strictly before** `0x6C000` |
+| `0x6C000..0x6E000` | Product persistence | Reserved for APS bindings, groups and application link keys |
+| `0x6E000..0x70000` | Product persistence | Reserved for the Green Power Proxy Table |
 | `0x70000..0x72000` | Product persistence | Two-sector durable child-table journal |
 | `0x72000..0x74000` | Product persistence | Two-sector application NV (`AppEndpoint1` plug state) |
 | `0x74000..0x76000` | Product persistence | Zigbee credentials and crash-safe frame-counter bounds |
@@ -199,13 +203,20 @@ Geometry-specific protected regions are:
 | Geometry | Additional defined regions |
 |---|---|
 | 512 KiB | factory/read-only `0x76000..0x78000`; the remaining upper flash is not exposed by the current product storage API |
-| 1 MiB | disabled candidate region `0x96000..0xFC000`; factory/read-only `0xFE000..0x100000`; gaps are not writable product storage |
+| 1 MiB | stock records `0xD8000..0xFE000`, never written; factory/read-only `0xFE000..0x100000`; gaps are not writable product storage |
 
-The board creates one `OnboardFlash` token. The product consumes it once and
-receives disjoint child/application/security partition tokens. The linker
-scripts export all boundaries and reject an image at or above the child
-journal. The build helper independently checks the ELF, binary size, RAM/cache
-layout, and linked journal/router symbols.
+On 1 MiB parts the stock records are the Tuya network storage, the bootloader
+marker (`0xF7000`), the pin configuration (`0xF8000`), a per-device record
+(`0xF9000`) and factory credentials (`0xFB000`). Earlier revisions listed
+`0x96000..0xFC000` as a candidate for an energy journal; that range overlapped
+them and is gone.
+
+The board creates one `OnboardFlash` token. The composition root consumes it
+once and receives one single-use token per partition. The linker scripts export
+all boundaries and reject an image at or above the first journal. The build
+helper independently checks the ELF, binary size, RAM/cache/stack layout, and
+linked journal/router symbols. Every erase and program first checks the stack
+guard.
 
 ### EFR32MG21 proof
 
@@ -234,25 +245,28 @@ Timer1, EFR32MG21 SysTick). It debounces with
 `zigbee_plug_controller::ButtonGesture` and classifies each completed gesture
 with the pure, host-tested `zigbee_plug_controller::button_action`:
 
-| Gesture | Safety trip latched | Joined | Action |
+| Gesture | Safety trip latched | Commissioned | Action |
 |---|---|---|---|
 | hold for 4 s | any | any | `FactoryReset` |
 | short press | yes | any | `ClearTrip` |
 | short press | no | yes | `ToggleRelay` |
 | short press | no | no | `RequestCommissioning` |
 
+A commissioned plug whose network is unreachable, or that is still rejoining,
+counts as commissioned: the button must always switch the load.
+
 The interrupt never touches Zigbee state. `RequestCommissioning` latches a
 flag and starts the searching blink; `PlugCore::step` drains it and calls the
-frontend's `request_commissioning()`. The joined state that the interrupt
+frontend's `request_commissioning()`. The membership that the interrupt
 reads is published by the main loop through
-`LocalControl::set_network_joined` after initialization and after every
+`LocalControl::set_commissioned` after initialization and after every
 network step, so it can be stale for at most one step. If the node joined in
-that window the router refuses the request and `PlugCore` toggles the relay
-through ZCL instead, so a press is never lost. A request latched while a
+that window `PlugCore` toggles the relay through ZCL instead, so a press is
+never lost. A request latched while a
 factory reset is pending stays queued and is serviced on the step after the
 reset, so a press made just after a coordinator Leave still starts pairing.
 
-Commissioning follows the shared router frontend at zigbee-rs `14ba6df`:
+Commissioning follows the shared router frontend at zigbee-rs `e44b931`:
 
 - first power-up of a never-commissioned plug steers without a press, the
   common smart-plug pairing flow;
@@ -302,6 +316,7 @@ The erase rules follow from that ordering:
 ## Fail-safe output behavior
 
 Every board configures the relay inactive before enabling its output driver.
+On TLSR8258 this is the first action of the firmware, before clock setup.
 For BRD4181A, the HAL clears the PC3 latch before changing the pin to
 push-pull. For TLSR8258 boards, the board writes the relay's inactive level
 before setting output-enable.
@@ -316,13 +331,9 @@ These are source, host-test, and build properties. Actual pin waveforms,
 brownout/reset behavior, relay hardware, and mains safety still require HIL
 and electrical validation.
 
-## Experiment-branch dependency
+## Core revision
 
-The manifests currently consume the adjacent
-[`14ba6df`](https://github.com/faronov/zigbee-rs/tree/14ba6df7309602cc31a08e97667c732d61b9580d)
-checkout by relative path. They are not pinned to the older published commit
-described by previous documentation.
-
-The public zigbee-rs GitHub Pages book is deployed from the core repository's
-main/deploy path. Branch source links above are authoritative for this
-migration until that branch is merged and Pages is deployed.
+Every manifest pins the same immutable core commit,
+[`e44b931`](https://github.com/faronov/zigbee-rs/tree/e44b931d4fe9c3457bf9e17674ed7806c415fc66).
+The build helper also takes the static stack tool from that checkout, so the
+gate always matches the pinned core.

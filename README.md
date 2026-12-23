@@ -1,10 +1,10 @@
 # zigbee-rs-plugs
 
 Pure-Rust, heap-free smart-plug products built on
-[`zigbee-rs@14ba6df`](https://github.com/faronov/zigbee-rs/tree/14ba6df7309602cc31a08e97667c732d61b9580d).
+[`zigbee-rs@e44b931`](https://github.com/faronov/zigbee-rs/tree/e44b931d4fe9c3457bf9e17674ed7806c415fc66).
 
-This development branch is the plug-side proof of the cross-platform
-application model. It keeps application/profile behavior, product policy,
+The repository is the plug side of the core's cross-platform application
+model. It keeps application/profile behavior, product policy,
 physical board resources, and chip HAL mechanisms separate:
 
 ```text
@@ -29,15 +29,14 @@ factory-reset ordering.
   `router_app::ParentRouterApp`. It requires a parent-capable MAC and a durable
   child-table store. All six TLSR8258 products use this path.
 - `AlwaysOnEndDevicePlugApp` composes the same private behavior core with
-  `router_app::AlwaysOnEndDeviceApp`. The EFR32 proof uses this path because
-  `Efr32s2Mac` does not implement `ParentMacDriver`; it is a conformant
-  receiver-on End Device, compiles without `zigbee-runtime/router`, and makes
-  no routing or child-service claim.
+  `router_app::AlwaysOnEndDeviceApp`. The EFR32 proof uses this path: a
+  conformant receiver-on End Device that compiles without
+  `zigbee-runtime/router` and makes no routing or child-service claim.
 
 Firmware `main.rs` files are composition roots only. Board crates own fitted
 pins and exclusive peripheral/storage tokens. Product crates own identity,
-flash partitioning, persistence construction, profile/policy selection, and
-deployment constraints.
+flash layout, protection limits, the board they run on, and deployment
+constraints.
 
 See [docs/architecture.md](docs/architecture.md) for the complete ownership,
 persistence, and reset model.
@@ -47,27 +46,36 @@ persistence, and reset model.
 All plug products share one button policy, implemented in
 `zigbee_plug_controller::button_action` and covered by host tests:
 
-- **short press, joined:** toggle the relay and report OnOff;
-- **short press, not joined:** start Network Steering; the LED blinks while
+- **short press, commissioned:** toggle the relay and report OnOff, also while
+  the network is unreachable;
+- **short press, factory-new:** start Network Steering; the LED blinks while
   searching or joining;
 - **short press, trip latched:** clear the protection or meter trip;
 - **hold for 4 s:** relay Off, factory reset, then pair again immediately.
 
 A never-commissioned plug starts pairing by itself on power-up. After a
 coordinator Leave/Remove the plug stays dark and waits for a short press,
-following the zigbee-rs `14ba6df` router policy. Details:
+following the zigbee-rs `e44b931` router policy. Details:
 [architecture](docs/architecture.md#button-and-commissioning).
 
 ## Validation status
 
 | Target | Role | Validation reached | Not proven |
 |---|---|---|---|
-| Six TLSR8258 plug products | Child-capable parent `Router` | Host tests plus tc32 compile, link, layout, symbol, AES-backend, and size gates | Any physical plug operation |
+| Six TLSR8258 plug products | Child-capable parent `Router` | Host tests plus tc32 compile, link, layout, symbol, AES-backend, static-stack, and size gates | Any physical plug operation |
 | EFR32MG21 BRD4181A proof | Always-on `EndDevice`, no routing/children | Host tests plus locked ARM release build and ELF/source/layout verifier | GPIO, flash, radio, commissioning, reset, safety, metering, or long-duration behavior on hardware |
 
 The EFR32 target is a **relay-only portability proof**. Its PC3/EXP10 signal is
 only a low-voltage logic output, and its meter supplies labeled synthetic
 zero-load data. It is not a mains-switching or metering implementation.
+
+**Green Power is not in the images yet.** The Proxy Basic is implemented and
+host-tested in the shared app, but with the full router tables it needs about
+1 KB more RAM than the core leaves at this revision. See the
+[RAM budget](firmware/tlsr8258-plug/README.md#ram-budget-and-green-power).
+
+[docs/safety.md](docs/safety.md#minimum-behaviour) lists which safety behaviour
+is implemented, which differs from the stock firmware, and which is missing.
 
 CI artifacts are experimental build evidence, not release images. No image in
 this repository is hardware-qualified, and no OTA image is published.
@@ -110,7 +118,7 @@ docs/                   architecture, hardware, evidence, and safety
 ## Development checkout
 
 The manifests pin every core/HAL dependency to immutable `zigbee-rs` commit
-[`14ba6df7309602cc31a08e97667c732d61b9580d`](https://github.com/faronov/zigbee-rs/commit/14ba6df7309602cc31a08e97667c732d61b9580d).
+[`e44b931d4fe9c3457bf9e17674ed7806c415fc66`](https://github.com/faronov/zigbee-rs/commit/e44b931d4fe9c3457bf9e17674ed7806c415fc66).
 Cargo fetches that revision directly; an adjacent core checkout is not
 required.
 
@@ -121,6 +129,8 @@ cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
 cargo build --workspace --release --locked
 cargo test --workspace --locked
+cargo test -p plug-router-app --features router --locked
+cargo test -p plug-router-app --features green-power --test green_power --locked
 cargo clippy --workspace --all-targets --locked -- \
   -D warnings -A clippy::chunks-exact-to-as-chunks
 cargo doc --workspace --no-deps --locked
@@ -142,12 +152,8 @@ The two firmware roots are validated separately:
   ```
 
 Development links in these documents intentionally target the reviewed
-[`14ba6df`](https://github.com/faronov/zigbee-rs/tree/14ba6df7309602cc31a08e97667c732d61b9580d)
+[`e44b931`](https://github.com/faronov/zigbee-rs/tree/e44b931d4fe9c3457bf9e17674ed7806c415fc66)
 core revision.
-The public zigbee-rs GitHub Pages book is deployed from the core repository's
-main/deploy path, so it will not describe this migration until the core branch
-is merged and Pages is deployed.
-
 Read [docs/safety.md](docs/safety.md) before connecting any programmer or
 load. Hardware and protocol provenance is listed in
 [docs/sources.md](docs/sources.md).
