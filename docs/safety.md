@@ -156,16 +156,21 @@ A frame with a good checksum can still be wrong.
 |---|---|---|
 | Power above voltage times current, or together with the chip's "no load" flag | rejected | third in a row |
 | Mains frequency outside 45 to 65 Hz | rejected | third in a row |
-| Fast current above twice the RMS current plus 2 A | suspect | fifth in a row, within 4 s |
+| Fast current above twice the RMS current plus 2 A | suspect | fifth one, unless the RMS current showed that load in between; within 4 s at a steady load |
 | Same value in every register as in the frames before | suspect from the third | eighth in a row |
 
 A suspect frame may be true: an inrush looks like that. Its values still count
-against the limits, but it never helps to close the relay, and the plug is not
-"healthy" while it lasts.
+against the limits, but it never helps to close the relay, and the 10 s and the
+hour of healthy running start again after it.
 
-After a suspect fast current the next request comes earlier, by 130 ms more each
-time. A heater that switches in step with the requests would otherwise look the
-same in every frame.
+After an odd fast current the plug asks again 400 ms later. That is the length of
+one RMS window, so a working current channel shows the load then, and the
+suspicion ends. A frame without load proves nothing and ends nothing: a
+thermostat would otherwise hide a dead current channel for ever. In the
+simulation a load of 3.2 s in every 3.7 s opens the relay within 6 s, 4 s in
+every minute within one minute, and 0.4 s in every 2 s, almost in step with the
+requests, within 2.5 minutes. If the current looks odd several times in a row,
+the next requests come at shifted times.
 
 **The energy counter is not used for protection.** One power sample a second says
 nothing about a load that switches in between: a healthy 2 kW heater that runs
@@ -178,7 +183,9 @@ follows the datasheet; no real BL0942 was measured.
 
 **Not detected:** a chip whose RMS current, fast current and power all read zero
 while its counter runs. Also a dead current channel with a load below about 2 A,
-because the fast current then stays under its offset.
+because the fast current then stays under its offset, and a load so short and so
+well in step with the requests that no frame sees it. A channel that reads too
+low, but not near zero, is found only at a steady load.
 
 That the voltage register always moves on a live supply is an assumption. It
 needs confirmation on hardware.
@@ -261,7 +268,11 @@ retained mark to "not clean" and lets the watchdog restart the chip after 4 s.
 Because of the mark the relay stays open, whatever is stored, and the restart
 stores that before anything else. If the flash refuses, the relay stays open and
 the interrupt keeps trying; the main loop then runs into the same error, and the
-plug restarts until the flash works. The third restart without an hour of healthy
+plug restarts until the flash works. If the main loop ends with an error, it first
+waits until the permit is withdrawn, so a power cut during these 4 s does not
+close the relay either. That includes a record that was written but could not be
+verified. A panic cannot wait; there the last verified record stays until the
+restart. The third restart without an hour of healthy
 running latches a fault. Nothing is written in the error handler itself.
 
 One case is left: the flash refuses to store an Off, and the power fails before a
@@ -276,28 +287,42 @@ The plug uses only the factory EUI-64, read twice with the same result. If
 that fails it stops with the relay off and leaves the network state alone.
 Falling back to another address would make the plug discard its network.
 
-## Not proven
+## Before mains
 
-These are source, host-test, and build properties. They do not replace tests on
-hardware:
+**Do not use these images on mains power yet.** The reviews found no open defect
+that forbids an isolated 3.3 V bench, but everything below is unproven. Host tests
+and build gates do not replace it.
 
-- inspect the actual output during power-up, reset, brownout, watchdog/panic,
-  flash failure, radio failure, and repeated reboot;
-- confirm that the scratch registers survive a watchdog reset and are zero
-  after a power cycle, and that the watchdog flag (`0x72` bit 0) tells the two
-  apart;
-- cut the power during a trip, a store and a sector erase, many times, and
-  compare the next start with the table;
-- measure how long the interrupt takes when it programs an inhibit, and whether
-  a radio acknowledgement still arrives in time;
-- first test without a connected mains load;
-- verify local control during scan, association, retry, rejoin, and joined
-  operation;
-- unplug or stall the meter interface and prove that the relay opens;
-- log an hour of frames at zero load and at a steady load, and confirm that no
-  frame is judged implausible or suspect;
-- measure relay timing and current/voltage protection against calibrated
-  equipment before attaching a real load.
+On the bench, with an isolated current-limited 3.3 V supply, no mains and no
+load. Simulate the meter:
+
+1. **Relay polarity and start-up.** Watch PC2 from power-up through boot, reset,
+   brownout, panic and repeated restarts. It must never reach the "on" level by
+   itself, also not before the first instruction.
+2. **Watchdog reset and marks.** The watchdog flag (`0x72` bit 0) is set after a
+   watchdog reset only. The scratch registers survive that reset and are zero
+   after a power cycle, also after a short one.
+3. **Flash interruption.** Cut the power during a trip, a record, the 4 s before a
+   restart and a sector erase, many times, and compare each next start with the
+   table. Do it again at the lowest supply voltage the chip runs at.
+4. **Interrupt latency and radio.** Measure the interrupt's run time with and
+   without a flash write, the longest gap between two interrupts, and how many
+   acknowledgements are lost.
+5. **Local control** during scan, association, retry, rejoin and joined operation.
+6. **Meter faults.** Silence, a stalled UART and broken frames open the relay in
+   the stated time.
+
+Then with a real BL0942, by a competent person and with calibrated instruments:
+
+7. **Frames of a real chip.** Log an hour at zero load and at a steady load. No
+   frame may be implausible or suspect. Confirm the 400 ms RMS window, the one
+   cycle of the fast current, and that the voltage register always moves.
+8. **Calibration** of voltage, current, power and energy against a reference
+   meter. The present factors are those of the reference board.
+9. **Real switched loads:** motor, compressor, burst-controlled heater, dimmer,
+   thermostat. None may trip as a meter fault.
+10. **Trips** at 16 A, at the power limit and at both voltage limits: level, delay,
+    and that the contacts really open under load.
 
 ## Minimum behaviour
 

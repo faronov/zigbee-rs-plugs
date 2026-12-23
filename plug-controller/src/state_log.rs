@@ -293,7 +293,7 @@ impl<F: NorFlash> StateLog<F> {
 
     /// Find out what the last append left in its slot. Nothing else may happen
     /// before: a withdrawal must reach the record that a restart would find.
-    fn read_back(&mut self) -> Result<(), StorageError> {
+    pub(crate) fn read_back(&mut self) -> Result<(), StorageError> {
         if let Some(old) = self.adopt()? {
             self.mark_replaced(old);
         }

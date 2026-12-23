@@ -178,7 +178,7 @@ pub fn run() -> ! {
     // The root future lives in `FUTURE_SLOT` and never moves once pinned. It
     // completes only on a fatal error.
     let _ = tlsr8258_rt::block_on_pinned(future);
-    local_control::enter_fault()
+    local_control::stop()
 }
 
 #[inline(never)]

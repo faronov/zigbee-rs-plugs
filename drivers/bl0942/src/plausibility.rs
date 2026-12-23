@@ -8,13 +8,15 @@
 //! - real power above the apparent power `V * I`;
 //! - power reported while the chip flags "no load";
 //! - no mains frequency, although the plug is powered from the mains;
-//! - a fast current far above the RMS current, in several frames;
+//! - a fast current far above the RMS current, again and again, while the RMS
+//!   current never shows that load;
 //! - a frame identical to the previous ones in every register. The voltage
 //!   register resolves 63 uV, so it moves on a live supply even at zero load.
 //!
 //! The last two can also be chance: an inrush, or a load that switched on just
-//! before the frame. Such a frame is a [`Verdict::Suspect`] until enough of
-//! them follow each other.
+//! before the frame. Such a frame is a [`Verdict::Suspect`] until there are
+//! enough of them. A frame without load proves nothing about the current channel
+//! and does not clear it: a thermostat would hide a dead channel for ever.
 //!
 //! The energy counter is not compared with the measured power. One power sample
 //! a second says nothing about a load that switches in between: a healthy 2 kW
@@ -44,14 +46,20 @@ const FAST_PER_MILLE: u64 = 363;
 /// this many times higher, plus the offset, before a frame counts.
 const FAST_FACTOR: u64 = 2;
 const FAST_OFFSET_MA: u64 = 2_000;
-/// Such frames in a row that mean the current channel is dead.
+/// Such frames, without a proof in between that the current channel works, that
+/// mean it is dead.
 pub const FAST_FRAMES: u8 = 5;
-/// After each such frame the next request comes this much earlier than the one
-/// before. A load that switches in step with the requests would otherwise look
-/// the same in every frame. The shortest interval still exceeds the 400 ms of
-/// the RMS current.
-const FAST_STEP_MS: u32 = 130;
-const _: () = assert!(REQUEST_INTERVAL_MS - (FAST_FRAMES as u32 - 1) * FAST_STEP_MS > 400);
+/// Time from a frame with such a fast current to the next request: the length
+/// of one RMS window. The window that contains the odd cycle has just ended
+/// then, and on a working meter the RMS current shows it.
+const FOLLOW_UP_MS: u32 = 400;
+/// After a second odd frame in a row, and each later one, the interval shrinks
+/// by this much from [`REQUEST_INTERVAL_MS`]. A load that takes one mains cycle
+/// in ten would otherwise look the same in every frame.
+const SHIFT_MS: u32 = 130;
+/// The part of the odd fast current that the RMS current has to reach. A single
+/// mains cycle, split between two windows, still reaches a sixth.
+const PROOF_DIVISOR: u32 = 8;
 
 /// No load behind a household socket uses more. A counter that moved faster
 /// was reset or misread.
@@ -83,7 +91,12 @@ pub enum Verdict {
 pub struct Plausibility {
     previous: Option<(RawFrame, u32)>,
     identical: u8,
+    /// Odd fast currents since the RMS current last proved itself, and the
+    /// newest of them, both on the scale of the fast register.
     fast_frames: u8,
+    fast_current_ma: u32,
+    /// How many frames in a row, up to the last, showed one.
+    fast_in_a_row: u8,
     count_uj: u64,
     /// Counter steps accepted since the start.
     counts: u32,
@@ -95,6 +108,8 @@ impl Plausibility {
             previous: None,
             identical: 0,
             fast_frames: 0,
+            fast_current_ma: 0,
+            fast_in_a_row: 0,
             // One kWh is 3.6e12 microjoules (mW * ms).
             count_uj: 3_600_000_000_000 / calibration.energy_counts_per_kwh as u64,
             counts: 0,
@@ -109,10 +124,10 @@ impl Plausibility {
 
     /// Time from the last request to the next.
     pub const fn request_interval_ms(&self) -> u32 {
-        if self.fast_frames < FAST_FRAMES {
-            REQUEST_INTERVAL_MS - self.fast_frames as u32 * FAST_STEP_MS
-        } else {
-            REQUEST_INTERVAL_MS
+        match self.fast_in_a_row {
+            1 => FOLLOW_UP_MS,
+            in_a_row @ 2..FAST_FRAMES => REQUEST_INTERVAL_MS - (in_a_row as u32 - 1) * SHIFT_MS,
+            _ => REQUEST_INTERVAL_MS,
         }
     }
 
@@ -126,23 +141,36 @@ impl Plausibility {
             };
             self.count_energy(previous, frame, now_ms.wrapping_sub(at_ms));
         }
-        self.fast_frames = if fast_current_differs(measurement) {
-            self.fast_frames.saturating_add(1)
+        let fast_differs = fast_current_differs(measurement);
+        if fast_differs {
+            self.fast_in_a_row = self.fast_in_a_row.saturating_add(1);
+            self.fast_frames = self.fast_frames.saturating_add(1);
+            self.fast_current_ma = measurement.fast_current_ma;
         } else {
-            0
-        };
+            self.fast_in_a_row = 0;
+            // Proven, or reported as broken and the load is gone.
+            if self.fast_frames >= FAST_FRAMES || self.current_proves_itself(measurement) {
+                self.fast_frames = 0;
+            }
+        }
 
-        if self.fast_frames >= FAST_FRAMES {
+        if fast_differs && self.fast_frames >= FAST_FRAMES {
             Verdict::Broken(Implausible::FastCurrent)
         } else if self.identical >= FROZEN_FRAMES - 1 {
             Verdict::Broken(Implausible::Frozen)
         } else if let Some(reason) = contradiction(frame, measurement) {
             Verdict::Contradiction(reason)
-        } else if self.fast_frames != 0 || self.identical >= SUSPECT_FRAMES - 1 {
+        } else if fast_differs || self.identical >= SUSPECT_FRAMES - 1 {
             Verdict::Suspect
         } else {
             Verdict::Sound
         }
+    }
+
+    /// The RMS current shows a load like the one that looked odd.
+    fn current_proves_itself(&self, measurement: Measurement) -> bool {
+        u64::from(measurement.current_ma) * FAST_PER_MILLE * u64::from(PROOF_DIVISOR)
+            >= u64::from(self.fast_current_ma) * 1_000
     }
 
     fn count_energy(&mut self, previous: RawFrame, frame: RawFrame, elapsed_ms: u32) {
@@ -305,23 +333,49 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_fast_current_is_suspect_and_the_fifth_in_a_row_is_broken() {
-        let mut meter = Meter::new();
+    fn only_a_measured_current_clears_a_suspicion() {
         let fast = |index| RawFrame {
             current_fast_rms: 20 * 91_137,
             ..frame(index)
         };
-        assert_eq!(meter.check.request_interval_ms(), 1_000);
-        for (index, interval_ms) in [(1, 870), (2, 740), (3, 610), (4, 480)] {
+        let quiet = |index| RawFrame {
+            current_rms: 0,
+            current_fast_rms: 0,
+            active_power: 0,
+            ..frame(index)
+        };
+        let loaded = |index| RawFrame {
+            current_rms: 3 * 251_066,
+            ..frame(index)
+        };
+        let broken = Verdict::Broken(Implausible::FastCurrent);
+
+        let mut meter = Meter::new();
+        for index in 0..FAST_FRAMES as u32 - 1 {
+            assert_eq!(meter.check(1_000, fast(3 * index)), Verdict::Suspect);
+            assert_eq!(meter.check.request_interval_ms(), FOLLOW_UP_MS);
+            assert_eq!(meter.check(400, quiet(3 * index + 1)), Verdict::Sound);
+            assert_eq!(meter.check.request_interval_ms(), REQUEST_INTERVAL_MS);
+            // 1 A is too little to explain 20 A.
+            assert_eq!(meter.check(1_000, frame(3 * index + 2)), Verdict::Sound);
+        }
+        assert_eq!(meter.check(1_000, fast(100)), broken);
+        assert_eq!(meter.check(400, fast(101)), broken);
+        // The relay is open. The count starts again.
+        assert_eq!(meter.check(400, quiet(102)), Verdict::Sound);
+        assert_eq!(meter.check(1_000, fast(103)), Verdict::Suspect);
+
+        let mut meter = Meter::new();
+        for (index, interval_ms) in [(1, 400), (2, 870), (3, 740), (4, 610)] {
             assert_eq!(meter.check(1_000, fast(index)), Verdict::Suspect);
             assert_eq!(meter.check.request_interval_ms(), interval_ms);
         }
-        assert_eq!(
-            meter.check(1_000, fast(5)),
-            Verdict::Broken(Implausible::FastCurrent)
-        );
-        assert_eq!(meter.check.request_interval_ms(), 1_000);
-        assert_eq!(meter.check(1_000, frame(6)), Verdict::Sound);
-        assert_eq!(meter.check(1_000, fast(7)), Verdict::Suspect);
+        assert_eq!(meter.check(1_000, fast(5)), broken);
+
+        let mut meter = Meter::new();
+        for index in 0..100 {
+            assert_eq!(meter.check(1_000, fast(2 * index)), Verdict::Suspect);
+            assert_eq!(meter.check(400, loaded(2 * index + 1)), Verdict::Sound);
+        }
     }
 }

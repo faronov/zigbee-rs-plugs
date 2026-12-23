@@ -303,6 +303,7 @@ impl Plug {
         let _ = self.service.exchange_relay(self.now_ms, None);
         // Power is gone if this fails.
         let _ = self.service.store(self.now_ms, self.main_state, false);
+        self.service.secure(self.now_ms);
         self.service.note_main_loop(self.now_ms);
     }
 
