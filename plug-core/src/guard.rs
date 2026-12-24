@@ -28,6 +28,9 @@ const CLEAN_READINGS: u8 = 2;
 const IMPLAUSIBLE_READINGS: u8 = 3;
 /// A closing relay needs a reading no older than this.
 const FRESH_MS: u32 = 3_000;
+/// A reading says nothing about what was switched less than this before: the
+/// meter shows its last complete 400 ms window, and the answer takes 64 ms.
+const METER_WINDOW_MS: u32 = 1_000;
 /// A closed relay opens after this long without a plausible reading.
 pub const METER_SILENCE_MS: u32 = 10_000;
 /// How long an On waits for the meter before it is dropped.
@@ -115,6 +118,12 @@ pub struct SafetyGuard {
     implausible_readings: u8,
     /// The last reading was suspect.
     suspect: bool,
+    /// The last reading was at most half of the allowed current.
+    low_load: bool,
+    /// A reading has shown the relay as it is now.
+    measured: bool,
+    /// The next reading may have been requested before the relay opened.
+    in_flight: bool,
     /// Last moment that was not healthy.
     trouble_ms: u32,
     closed_ms: u32,
@@ -134,6 +143,9 @@ impl SafetyGuard {
             safe_readings: 0,
             implausible_readings: 0,
             suspect: false,
+            low_load: false,
+            measured: false,
+            in_flight: false,
             trouble_ms: now_ms,
             closed_ms: now_ms,
         }
@@ -191,6 +203,25 @@ impl SafetyGuard {
         self.relay_on && self.healthy_now(now_ms)
     }
 
+    /// The relay is closed, everything [is clean](Self::is_clean), and the last
+    /// reading is at most `age_ms` old: the next one is still far away. A
+    /// reading from before the relay closed does not count.
+    pub const fn has_just_read(&self, now_ms: u32, age_ms: u32) -> bool {
+        self.is_clean(now_ms)
+            && self.measured
+            && now_ms.wrapping_sub(self.last_reading_ms) <= age_ms
+    }
+
+    /// The last reading shows at most half of the allowed current.
+    pub const fn is_load_low(&self) -> bool {
+        self.low_load
+    }
+
+    /// Whether a reading has arrived that shows the relay as it is now.
+    pub const fn is_measured(&self) -> bool {
+        self.measured
+    }
+
     /// How long the meter has worked without a violation, a fault or a suspect
     /// reading.
     pub const fn healthy_ms(&self, now_ms: u32) -> u32 {
@@ -215,6 +246,13 @@ impl SafetyGuard {
         self.last_reading_ms = now_ms;
         self.implausible_readings = 0;
         self.suspect = reading.suspect;
+        self.measured |= if self.relay_on {
+            now_ms.wrapping_sub(self.closed_ms) >= METER_WINDOW_MS
+        } else {
+            !self.in_flight
+        };
+        self.in_flight = false;
+        self.low_load = reading.current_ma <= self.config.max_current_ma >> 1;
         let Some(fault) = self.config.violation(reading) else {
             self.safe_readings = if reading.suspect {
                 0
@@ -314,6 +352,8 @@ impl SafetyGuard {
             self.closing = None;
             self.relay_on = true;
             self.closed_ms = now_ms;
+            self.measured = false;
+            self.low_load = false;
         }
     }
 
@@ -364,6 +404,10 @@ impl SafetyGuard {
     }
 
     const fn open(&mut self) {
+        if self.relay_on {
+            self.measured = false;
+            self.in_flight = true;
+        }
         self.relay_on = false;
         self.closing = None;
     }

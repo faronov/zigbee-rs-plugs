@@ -15,14 +15,14 @@ memory partitions.
 
 Both scripts export:
 
+- `_app_nv_start_` / `_app_nv_end_` — plug state, a ring of eight sectors,
+  `0x64000..0x6C000`;
 - `_aps_nv_start_` / `_aps_nv_end_` — reserved for the APS-table journal,
   `0x6C000..0x6E000`;
 - `_gp_nv_start_` / `_gp_nv_end_` — reserved for the Green Power Proxy Table,
   `0x6E000..0x70000`;
 - `_child_nv_start_` / `_child_nv_end_` — child-table journal,
   `0x70000..0x72000`;
-- `_app_nv_start_` / `_app_nv_end_` — plug state,
-  `0x72000..0x74000`;
 - `_security_nv_start_` / `_security_nv_end_` — Zigbee security/counter
   journal, `0x74000..0x76000`;
 - `_factory_data_start_` / `_factory_data_end_` — geometry-specific
@@ -34,7 +34,7 @@ The 1 MiB script also exports `_stock_protected_start_` and
 bootloader marker, pin configuration and factory credentials. No `MEMORY`
 entry or Rust accessor exists for it.
 
-The image must end **strictly before** `_aps_nv_start_` (`0x6C000`).
+The image must end **strictly before** `_app_nv_start_` (`0x64000`).
 Ending at the boundary is rejected. The scripts also assert that all regions
 are disjoint and ascending.
 
@@ -95,7 +95,7 @@ The helper then:
    forwarding-only `RelayRouter` leakage;
 6. runs the pinned core's static stack tool with
    `scripts/tlsr8258-stack-gate.args`;
-7. writes a `*.size.json` report using `0x6C000` as the image budget.
+7. writes a `*.size.json` report using `0x64000` as the image budget.
 
 This is compile/link evidence only. It does not validate program/erase,
 journal rollover, reset retention, or any other operation on a fitted flash

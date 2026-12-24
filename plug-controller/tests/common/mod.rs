@@ -8,7 +8,9 @@ use std::rc::Rc;
 use embedded_storage::nor_flash::{
     ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
 };
-use zigbee_plug_controller::{ControlService, MainLoopState, Outputs, StartUp};
+use zigbee_plug_controller::{
+    ControlService, FlashWork, MainLoopState, Outputs, Search, StartUp, Stored,
+};
 use zigbee_plug_core::{Fault, ProtectionConfig, Reading, RetainedMark};
 
 pub const SECTOR: usize = 4096;
@@ -29,6 +31,8 @@ pub enum Glitch {
     Unreadable,
     /// Writes are refused, as by a supply voltage check.
     Refused,
+    /// Writes and erases do nothing and report no error, as on a locked chip.
+    Locked,
     /// Writes clear so many bits and then report an error.
     Partial(usize),
 }
@@ -37,21 +41,39 @@ pub enum Glitch {
 #[derive(Clone)]
 pub struct Nor {
     pub bytes: Vec<u8>,
+    /// Bytes that a write has touched since the last erase, also with 0xFF.
+    pub programmed: Vec<bool>,
     pub steps_left: usize,
     pub erases: usize,
+    /// The same for each sector.
+    pub wear: Vec<usize>,
+    pub writes: usize,
     /// Calls so far, and those that go wrong.
     pub calls: usize,
     pub glitch: Option<(Range<usize>, Glitch)>,
+    /// This sector ignores every erase and write without a word.
+    pub stuck: Option<usize>,
+    /// So many more reads of it look erased.
+    pub blank_reads: usize,
 }
 
 impl Nor {
     pub fn new() -> Self {
+        Self::with_sectors(2)
+    }
+
+    pub fn with_sectors(count: usize) -> Self {
         Self {
-            bytes: vec![0xFF; 2 * SECTOR],
+            bytes: vec![0xFF; count * SECTOR],
+            programmed: vec![false; count * SECTOR],
             steps_left: usize::MAX,
             erases: 0,
+            wear: vec![0; count],
+            writes: 0,
             calls: 0,
             glitch: None,
+            stuck: None,
+            blank_reads: 0,
         }
     }
 
@@ -100,6 +122,12 @@ impl Flash {
         self.0.borrow_mut().glitch = None;
     }
 
+    /// Writes and erases so far.
+    pub fn writes(&self) -> (usize, usize) {
+        let nor = self.0.borrow();
+        (nor.writes, nor.erases)
+    }
+
     /// The content as the next start finds it.
     pub fn content(&self) -> Nor {
         self.0.borrow().powered()
@@ -120,11 +148,15 @@ impl ReadNorFlash for Flash {
         }
         let start = offset as usize;
         bytes.copy_from_slice(&nor.bytes[start..start + bytes.len()]);
+        if nor.stuck == Some(start / SECTOR) && nor.blank_reads > 0 {
+            nor.blank_reads -= 1;
+            bytes.fill(0xFF);
+        }
         Ok(())
     }
 
     fn capacity(&self) -> usize {
-        2 * SECTOR
+        self.0.borrow().bytes.len()
     }
 }
 
@@ -136,37 +168,106 @@ impl NorFlash for Flash {
     fn erase(&mut self, from: u32, to: u32) -> Result<(), PowerCut> {
         assert!(from.is_multiple_of(SECTOR as u32) && to == from + SECTOR as u32);
         let nor = &mut *self.0.borrow_mut();
+        if nor.steps_left == 0 {
+            return Err(PowerCut);
+        }
         nor.erases += 1;
+        nor.wear[from as usize / SECTOR] += 1;
+        if nor.stuck == Some(from as usize / SECTOR) {
+            return Ok(());
+        }
+        if matches!(nor.glitch(), Some(Glitch::Locked)) {
+            return Ok(());
+        }
         for start in (from as usize..to as usize).step_by(256) {
             nor.step()?;
             nor.bytes[start..start + 256].fill(0xFF);
+            nor.programmed[start..start + 256].fill(false);
         }
         Ok(())
     }
 
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), PowerCut> {
         assert!(offset.is_multiple_of(4) && bytes.len().is_multiple_of(4));
+        self.program(offset, bytes)
+    }
+}
+
+impl Flash {
+    /// Every byte once, because no datasheet promises more, and from SRAM: the
+    /// TLSR8258 cannot read a constant from the flash that it programs.
+    fn program(&self, offset: u32, bytes: &[u8]) -> Result<(), PowerCut> {
+        assert!(is_on_the_stack(bytes), "the source is not in SRAM");
         let nor = &mut *self.0.borrow_mut();
+        nor.writes += 1;
+        if nor.stuck == Some(offset as usize / SECTOR) {
+            return Ok(());
+        }
         if nor.steps_left == 0 {
             return Err(PowerCut);
         }
         let mut bits_left = match nor.glitch() {
             Some(Glitch::Refused) => return Err(PowerCut),
+            Some(Glitch::Locked) => return Ok(()),
             Some(Glitch::Partial(bits)) => bits,
             _ => usize::MAX,
         };
         let start = offset as usize;
+        for index in 0..bytes.len() {
+            assert!(!nor.programmed[start + index], "programmed twice");
+        }
         for (index, &value) in bytes.iter().enumerate() {
-            assert_eq!(nor.bytes[start + index], 0xFF, "programmed twice");
             for bit in 0..8 {
                 if value & (1 << bit) == 0 {
                     bits_left = bits_left.checked_sub(1).ok_or(PowerCut)?;
                     nor.step()?;
+                    nor.programmed[start + index] = true;
                     nor.bytes[start + index] &= !(1 << bit);
                 }
             }
         }
+        nor.programmed[start..start + bytes.len()].fill(true);
         Ok(())
+    }
+}
+
+/// Constants lie far away from the stack of a test thread, which has 2 MiB.
+fn is_on_the_stack(bytes: &[u8]) -> bool {
+    let here = 0u8;
+    (&raw const here).addr().abs_diff(bytes.as_ptr().addr()) < 2 << 20
+}
+
+/// The same flash as the TLSR8258 uses it, with single bytes.
+#[derive(Clone)]
+pub struct ByteFlash(pub Flash);
+
+impl ErrorType for ByteFlash {
+    type Error = PowerCut;
+}
+
+impl ReadNorFlash for ByteFlash {
+    const READ_SIZE: usize = 1;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), PowerCut> {
+        self.0.read(offset, bytes)
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+impl NorFlash for ByteFlash {
+    const WRITE_SIZE: usize = 1;
+    const ERASE_SIZE: usize = SECTOR;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), PowerCut> {
+        self.0.erase(from, to)
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), PowerCut> {
+        assert_eq!(offset / 256, (offset + bytes.len() as u32 - 1) / 256);
+        self.0.program(offset, bytes)
     }
 }
 
@@ -217,6 +318,9 @@ pub struct Plug {
     pub mark: [u8; 2],
     pub outputs: Outputs,
     pub pressed: bool,
+    pub search: Search,
+    /// Full second of the last reading.
+    read_s: u32,
 }
 
 /// What a plug leaves for its next life.
@@ -267,6 +371,7 @@ impl Plug {
             main_state: MainLoopState {
                 start_up,
                 energy_uwh: 0,
+                energy_is_measured: true,
             },
             mark: RetainedMark::OTHER,
             outputs: Outputs {
@@ -276,7 +381,14 @@ impl Plug {
                 clean: false,
             },
             pressed: false,
+            search: Search::new(),
+            read_s: 0,
         }
+    }
+
+    /// Ask for the only journal of this plug.
+    pub fn allows(&mut self, work: FlashWork) -> bool {
+        self.service.allows(self.now_ms, work, &mut self.search)
     }
 
     pub fn relay_on(&self) -> bool {
@@ -285,7 +397,8 @@ impl Plug {
 
     pub fn interrupt(&mut self) {
         self.now_ms += 10;
-        if self.now_ms.is_multiple_of(1_000) {
+        if self.now_ms / 1_000 != self.read_s {
+            self.read_s = self.now_ms / 1_000;
             let guard = self.service.guard_mut();
             match self.meter {
                 Meter::Reads(reading) => guard.on_reading(self.now_ms, reading),
@@ -303,8 +416,14 @@ impl Plug {
         let _ = self.service.exchange_relay(self.now_ms, None);
         // Power is gone if this fails.
         let _ = self.service.store(self.now_ms, self.main_state, false);
+        let _ = self.service.make_room(self.now_ms, false);
         self.service.secure(self.now_ms);
         self.service.note_main_loop(self.now_ms);
+    }
+
+    /// A record that does not wait. `false` if the flash refused it.
+    pub fn store_now(&mut self) -> bool {
+        self.service.store(self.now_ms, self.main_state, true) == Ok(Stored::Done)
     }
 
     pub fn run(&mut self, duration_ms: u32) {
@@ -368,11 +487,7 @@ impl Plug {
             }
             *self = Self::start_on(flash, &remains, Meter::Reads(GOOD));
             self.run(200);
-            if self
-                .service
-                .store(self.now_ms, self.main_state, true)
-                .is_ok()
-            {
+            if self.store_now() {
                 return;
             }
         }

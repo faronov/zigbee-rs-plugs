@@ -1,6 +1,6 @@
 //! What the plug stores: relay state, fault, start-up setting, energy.
 //!
-//! Two flash sectors hold a row of 32-byte slots. The main loop appends a new
+//! A ring of flash sectors, two or more, holds a row of 32-byte slots. The main loop appends a new
 //! slot for every change. The control interrupt never appends. It can only
 //! *withdraw* what the newest slot says, by clearing bits in fields that were
 //! left erased for this:
@@ -20,6 +20,13 @@
 //! old one with its cleared fields stays the newest. Afterwards the old slot is
 //! marked as replaced. If the newest slot is lost later, that mark tells it
 //! apart from a true last state.
+//!
+//! # Erasing
+//!
+//! An erase stops everything for up to 0.8 s, so it never happens inside
+//! [`store`](StateLog::store). [`StateLog::make_room`] erases the sector that
+//! comes next, at a time its caller chooses. Until then a full log refuses new
+//! records. Withdrawing always works.
 //!
 //! | Offset | Content |
 //! |---|---|
@@ -194,22 +201,28 @@ impl Slot {
     }
 }
 
-/// The two sectors, and the newest state in RAM.
+/// A ring of two sectors or more, and the newest state in RAM.
 pub struct StateLog<F> {
     flash: F,
-    /// Slot index of the newest record, over both sectors.
+    /// Slot index of the newest record, over all sectors.
     newest: Option<u32>,
     /// A slot that was programmed and could not be read back yet. It may hold
     /// the newest record.
     unread: Option<u32>,
     sequence: u32,
+    /// The newest record.
     state: PlugState,
+    /// The next sector was erased in this run and not written since.
+    room: bool,
+    /// The sector in use takes no more records.
+    full: bool,
 }
 
 impl<F: NorFlash> StateLog<F> {
     const SLOTS: u32 = (F::ERASE_SIZE / SLOT) as u32;
 
-    /// Read the stored state. `flash` is a partition of two sectors.
+    /// Read the stored state. `flash` is a partition of two sectors
+    /// or more.
     ///
     /// Erased sectors are a new plug. Sectors that hold something, but no
     /// newest record, are a lost state: see [`Fault::Storage`].
@@ -224,11 +237,13 @@ impl<F: NorFlash> StateLog<F> {
             unread: None,
             sequence: 0,
             state: PlugState::NEW,
+            room: false,
+            full: false,
         };
         let mut found: Option<(u32, Slot)> = None;
         let mut before: Option<(u32, Slot)> = None;
         let mut blank = true;
-        for index in 0..2 * Self::SLOTS {
+        for index in 0..log.sectors() * Self::SLOTS {
             let bytes = log.read(index)?;
             if bytes == [ERASED; SLOT] {
                 continue;
@@ -276,19 +291,46 @@ impl<F: NorFlash> StateLog<F> {
         self.newest.is_some()
     }
 
-    /// Append `state` and verify it.
-    pub fn store(&mut self, state: PlugState) -> Result<(), StorageError> {
+    /// Append `state` and verify it. `false` if there is no room for it.
+    pub fn store(&mut self, state: PlugState) -> Result<bool, StorageError> {
         self.read_back()?;
         let sequence = self.sequence.checked_add(1).ok_or(StorageError)?;
-        let index = self.free_slot()?;
+        let Some(index) = self.free_slot()? else {
+            return Ok(false);
+        };
         self.unread = Some(index);
         self.program(index * SLOT as u32, &state.encode(sequence))?;
         self.read_back()?;
         if self.newest == Some(index) && self.state == state {
-            Ok(())
+            Ok(true)
         } else {
             Err(StorageError)
         }
+    }
+
+    /// Whether the next sector is erased and waits for records.
+    pub const fn has_room(&self) -> bool {
+        self.room
+    }
+
+    /// At least three quarters of the sector in use are full, or it takes no
+    /// more records.
+    pub const fn is_almost_full(&self) -> bool {
+        match self.newest {
+            Some(newest) if !self.full => (newest % Self::SLOTS + 1) * 4 >= Self::SLOTS * 3,
+            _ => true,
+        }
+    }
+
+    /// Erase the sector after the one with the newest record. The caller knows
+    /// that everything may stand still for that long.
+    pub fn make_room(&mut self) -> Result<(), StorageError> {
+        self.read_back()?;
+        let sector = self.next_sector();
+        self.room = false;
+        self.erase(sector)?;
+        self.room = true;
+        Ok(())
     }
 
     /// Find out what the last append left in its slot. Nothing else may happen
@@ -314,7 +356,10 @@ impl<F: NorFlash> StateLog<F> {
         self.unread = None;
         // Used up, also by a record that is not whole.
         self.sequence += 1;
-        Ok(Slot::decode(&bytes).and_then(|slot| {
+        // A sector that ignored its erase still holds an older record here.
+        let written =
+            Slot::decode(&bytes).filter(|slot| slot.sequence == self.sequence && !slot.replaced);
+        Ok(written.and_then(|slot| {
             self.state = slot.state;
             self.newest.replace(index)
         }))
@@ -336,14 +381,16 @@ impl<F: NorFlash> StateLog<F> {
     /// the next [`store`](Self::store).
     pub fn inhibit(&mut self, fault: Fault) -> Result<(), StorageError> {
         self.read_back()?;
-        if self.state.fault.is_none()
-            && let Some(index) = self.newest
-        {
+        // A stored fault keeps the relay open, whatever the record says.
+        if self.state.fault.is_some() {
+            return Ok(());
+        }
+        if let Some(index) = self.newest {
             let code = fault as u8;
             self.clear_bits(index, FAULT, [code, !code, 0, 0])?;
         }
         self.state.relay = StoredRelay::Unsettled;
-        self.state.fault.get_or_insert(fault);
+        self.state.fault = Some(fault);
         Ok(())
     }
 
@@ -353,21 +400,43 @@ impl<F: NorFlash> StateLog<F> {
         let _ = self.clear_bits(index, REPLACED, [0; FIELD]);
     }
 
-    /// The slot after the newest, or the first of the other sector, erased.
-    fn free_slot(&mut self) -> Result<u32, StorageError> {
-        let Some(newest) = self.newest else {
-            self.erase(0)?;
-            return Ok(0);
-        };
-        let sector = newest / Self::SLOTS;
-        let next = newest + 1;
-        // A slot that a power cut left half written ends its sector.
-        if next / Self::SLOTS == sector && self.read(next)? == [ERASED; SLOT] {
-            return Ok(next);
+    fn sectors(&self) -> u32 {
+        (self.flash.capacity() / F::ERASE_SIZE) as u32
+    }
+
+    /// Where the record after a full sector goes.
+    fn next_sector(&self) -> u32 {
+        match self.newest {
+            Some(newest) => {
+                let next = newest / Self::SLOTS + 1;
+                if next < self.sectors() { next } else { 0 }
+            }
+            None => 0,
         }
-        let other = 1 - sector;
-        self.erase(other)?;
-        Ok(other * Self::SLOTS)
+    }
+
+    /// The slot after the newest record, or the first of the next sector if
+    /// that is ready. It is erased.
+    fn free_slot(&mut self) -> Result<Option<u32>, StorageError> {
+        if let Some(newest) = self.newest {
+            let sector = newest / Self::SLOTS;
+            let next = newest + 1;
+            // A slot that a power cut left half written ends its sector.
+            if next / Self::SLOTS == sector && self.read(next)? == [ERASED; SLOT] {
+                return Ok(Some(next));
+            }
+        }
+        // The next record starts a new sector, or there is no room for it.
+        self.full = !self.room;
+        if !core::mem::replace(&mut self.room, false) {
+            return Ok(None);
+        }
+        let next = self.next_sector() * Self::SLOTS;
+        if self.read(next)? == [ERASED; SLOT] {
+            Ok(Some(next))
+        } else {
+            Err(StorageError)
+        }
     }
 
     fn read(&mut self, index: u32) -> Result<[u8; SLOT], StorageError> {

@@ -125,7 +125,10 @@ The private core is the single implementation of:
 - the exchange between the ZCL OnOff attribute and the relay, both ways. A
   local change wins, and an On the guard refuses becomes Off;
 - `ControlService::store` before and after every network step: a changed relay
-  state, fault or setting, and the energy every 60 seconds;
+  state, fault or setting, and the energy every 10 Wh. It takes the newest
+  reading first;
+- the erased sectors: `make_room` for the plug state and `SpareSector::prepare`
+  for the journals of the network stack, in every pass;
 - the mandatory 100 ms On/Off tick;
 - cluster values from the newest meter sample;
 - network-status-to-LED mapping;
@@ -161,6 +164,25 @@ once a second. It programs flash only when a trip, an overload or a changed
 relay must become durable. That takes a few milliseconds and can cost
 an acknowledgement; the sender then repeats its frame. Erasing a sector is left to the main
 loop.
+
+### Flash writes of the main loop
+
+```text
+SecurityStateJournal, ChildTableJournal      zigbee-runtime
+  in Prepared                                plug-router-app: tells the sectors
+                                             where the newest record is
+  on Sectors                                 plug-controller: splits pages, erases
+                                             the next sector ahead of time
+  with AllowedMoments                        plug-router-app: masks the interrupt
+    -> ControlService::allows                the only place with the rules
+  on PartitionFlash                          the platform's flash
+```
+
+A new journal needs an implementation of `Journal`, which names its sectors, and
+its store trait on `Prepared`. The condition: after a successful store the last
+written sector holds everything that counts. `locate` runs once at every start,
+while the relay is open. For the rules see
+[`safety.md`](safety.md#flash-and-the-control-interrupt).
 
 `ControlService` owns the plug state's flash partition, so the interrupt and
 the main loop cannot write it at the same time. Other partitions belong to the
@@ -208,11 +230,12 @@ Both 512 KiB and 1 MiB layouts use the same protected low-flash boundaries:
 
 | Range | Owner | Purpose |
 |---|---|---|
-| `0x00000..0x6C000` | Product firmware image | Image must end **strictly before** `0x6C000` |
+| `0x00000..0x64000` | Product firmware image | Image must end **strictly before** `0x64000` |
+| `0x64000..0x6C000` | Product persistence | Plug state (`StateLog`), a ring of eight sectors |
 | `0x6C000..0x6E000` | Product persistence | Reserved for APS bindings, groups and application link keys |
 | `0x6E000..0x70000` | Product persistence | Reserved for the Green Power Proxy Table |
 | `0x70000..0x72000` | Product persistence | Two-sector durable child-table journal |
-| `0x72000..0x74000` | Product persistence | Two-sector plug state (`StateLog`) |
+| `0x72000..0x74000` | - | Not used |
 | `0x74000..0x76000` | Product persistence | Zigbee credentials and crash-safe frame-counter bounds |
 
 Geometry-specific protected regions are:

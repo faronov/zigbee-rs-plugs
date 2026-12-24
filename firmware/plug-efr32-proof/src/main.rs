@@ -18,9 +18,9 @@ use embassy_executor::Spawner;
 use plug_efr32_proof::{
     meter::DevelopmentFixedMeter,
     profile::PlugProfile,
-    storage::{ApplicationFlash, FlashStorageCell, SecurityStore},
+    storage::{self, ApplicationFlash, FlashStorageCell},
 };
-use plug_router_app::{AlwaysOnEndDevicePlugApp, PlugStatus};
+use plug_router_app::{AllowedMoments, AlwaysOnEndDevicePlugApp, PlugStatus, Prepared};
 use router_app::{AlwaysOnEndDeviceApp, NoDiagnostics, RouterParts};
 use static_cell::StaticCell;
 use zigbee_mac::efr32s2::{Efr32s2RadioPhy, Efr32s2SoftMac};
@@ -36,6 +36,8 @@ use zigbee_zcl::clusters::basic::PowerSource;
 #[allow(unused_imports)]
 use efr32s2_hal::vectors::__INTERRUPTS;
 
+/// The security journal waits for the control interrupt.
+type SecurityStore = Prepared<storage::SecurityStore<AllowedMoments<platform::EfrLocalControl>>>;
 type ProofDevice = ZigbeeDevice<Efr32s2SoftMac, EndDevice>;
 type ProofEndDevice = AlwaysOnEndDeviceApp<
     'static,
@@ -84,8 +86,9 @@ fn retain_proof_markers() {
 }
 
 fn open_storage(token: StorageToken) -> (ApplicationFlash, &'static mut SecurityStore) {
-    let (application, security) = plug_efr32_proof::storage::open_storage(token, &FLASH_CELL);
-    (application, SECURITY.init(security))
+    let moments = AllowedMoments(platform::EfrLocalControl);
+    let (application, security) = storage::open_storage(token, &FLASH_CELL, moments);
+    (application, SECURITY.init(Prepared::new(security)))
 }
 
 #[embassy_executor::main]
@@ -153,6 +156,18 @@ async fn main(_spawner: Spawner) {
         )
         .build_into(DEVICE.uninit());
 
+    // Before the first write to the security journal, which waits for it.
+    let now_ms = embassy_time::Instant::now().as_millis() as u32;
+    // The proof has no watchdog, so every start is a plain one.
+    let service = ControlService::start(
+        ProtectionConfig::DEFAULT,
+        application_flash,
+        StartupCause::PowerOn,
+        now_ms,
+    )
+    .unwrap_or_else(|_| platform::reset());
+    platform::init_local_control(relay, led.into_led(), button.into_button(), service, now_ms);
+
     // Durable keys and counters must never resume under a different EUI-64.
     if device
         .reset_security_state_if_identity_changed(security_store, ieee_address)
@@ -160,6 +175,8 @@ async fn main(_spawner: Spawner) {
     {
         platform::reset();
     }
+
+    security_store.locate();
 
     let node = ZigbeeNode::new(device, security_store, profile);
     let end_device: ProofEndDevice = AlwaysOnEndDeviceApp::new(
@@ -172,17 +189,6 @@ async fn main(_spawner: Spawner) {
         ),
     )
     .unwrap_or_else(|_| platform::reset());
-
-    let now_ms = embassy_time::Instant::now().as_millis() as u32;
-    // The proof has no watchdog, so every start is a plain one.
-    let service = ControlService::start(
-        ProtectionConfig::DEFAULT,
-        application_flash,
-        StartupCause::PowerOn,
-        now_ms,
-    )
-    .unwrap_or_else(|_| platform::reset());
-    platform::init_local_control(relay, led.into_led(), button.into_button(), service, now_ms);
     let app = APP.init(AlwaysOnEndDevicePlugApp::new(
         end_device,
         DevelopmentFixedMeter::new(),

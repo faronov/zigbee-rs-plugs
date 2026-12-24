@@ -40,6 +40,10 @@ name = "lifecycle"
 required-features = ["router"]
 
 [[test]]
+name = "journal"
+required-features = ["router"]
+
+[[test]]
 name = "green_power"
 required-features = ["green-power"]
 

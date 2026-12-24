@@ -13,7 +13,7 @@ use core::future::Future;
 use core::mem::{MaybeUninit, size_of};
 use core::pin::Pin;
 
-use plug_router_app::{PlugRouterApp, PlugStatus};
+use plug_router_app::{AllowedMoments, PlugRouterApp, PlugStatus, Prepared};
 use router_app::{
     NoDiagnostics, NoSupervisor, ParentRouterApp, PersistentChildren, RouterParts, RouterPolicy,
 };
@@ -21,7 +21,7 @@ use tlsr8258_hal::gpio;
 use tlsr8258_hal::root::RootSlot;
 use zigbee_mac::telink::TelinkRouterMac;
 use zigbee_plug_profile::ZigbeePlug;
-use zigbee_plug_storage::flash::{self as storage, ChildStore, SecurityStore};
+use zigbee_plug_storage::flash as storage;
 use zigbee_plug_storage::{
     ChildTablePartition, Partitions, SecurityPartition, split_onboard_flash, stack_guard,
 };
@@ -41,6 +41,10 @@ use crate::router_support;
 const ENDPOINT: u8 = 1;
 static ROUTER_POLICY: RouterPolicy = RouterPolicy::DEFAULT;
 
+/// The journals of the network stack wait for the control interrupt.
+type Moments = AllowedMoments<TlsrLocalControl>;
+type ChildStore = Prepared<storage::ChildStore<Moments>>;
+type SecurityStore = Prepared<storage::SecurityStore<Moments>>;
 type Device = ZigbeeDevice<TelinkRouterMac, Router>;
 type PlugProfile = DeviceProfile<ZigbeePlug>;
 type PlugNode = ZigbeeNode<'static, TelinkRouterMac, SecurityStore, PlugProfile, Router>;
@@ -103,7 +107,11 @@ fn build_profile(outputs: &StartupOutputs) -> &'static mut PlugProfile {
 fn open_security_store(partition: SecurityPartition) -> &'static mut SecurityStore {
     place(
         &SECURITY_SLOT,
-        storage::security_store(partition, product::PRODUCT.flash),
+        Prepared::new(storage::security_store(
+            partition,
+            product::PRODUCT.flash,
+            AllowedMoments(TlsrLocalControl),
+        )),
     )
 }
 
@@ -154,9 +162,12 @@ fn build_app(
     meter: Bl0942Meter,
 ) -> &'static mut PlugApp {
     let layout = product::PRODUCT.flash;
+    let moments = AllowedMoments(TlsrLocalControl);
+    let mut children = Prepared::new(storage::child_table_store(children, layout, moments));
+    children.locate();
     let Ok(router) = ParentRouterApp::new(
         node,
-        PersistentChildren::new(storage::child_table_store(children, layout)),
+        PersistentChildren::new(children),
         &ROUTER_POLICY,
         RouterParts::new(
             PlugStatus::new(TlsrLocalControl),
@@ -260,6 +271,7 @@ fn init() -> Pin<&'static mut impl Future> {
     {
         local_control::enter_fault()
     }
+    security.locate();
     let app = build_app(ZigbeeNode::new(device, security, profile), children, meter);
 
     let future = place(&FUTURE_SLOT, drive(app));

@@ -78,6 +78,11 @@ impl Link {
         })
     }
 
+    /// A request was sent and its answer is still to come.
+    pub const fn is_waiting(&self) -> bool {
+        self.waiting
+    }
+
     /// See [`Plausibility::counts`].
     pub const fn energy_counts(&self) -> u32 {
         self.plausibility.counts()
@@ -234,6 +239,7 @@ mod tests {
         let mut port = FakePort::default();
         assert_eq!(link.poll(0, &mut port), LinkEvent::Idle);
         assert_eq!(port.requests, [[0x58, 0xAA]]);
+        assert!(link.is_waiting());
 
         let bytes = encode(0, idle_frame());
         let mut now = 20;
@@ -248,6 +254,7 @@ mod tests {
             }
             now += 10;
         }
+        assert!(!link.is_waiting());
         // The next request keeps its cadence, measured from the last request.
         assert_eq!(link.poll(990, &mut port), LinkEvent::Idle);
         assert_eq!(port.requests.len(), 1);
