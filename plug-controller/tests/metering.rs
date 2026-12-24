@@ -12,7 +12,7 @@ use std::f64::consts::{PI, SQRT_2};
 
 use bl0942::{Calibration, Link, LinkEvent, Port, PortError};
 use common::{Flash, Nor};
-use zigbee_plug_controller::ControlService;
+use zigbee_plug_controller::{ControlService, FlashWork};
 use zigbee_plug_core::{Fault, ProtectionConfig, Reading, StartupCause};
 
 const VOLTS: f64 = 230.0;
@@ -244,6 +244,7 @@ impl Bench {
                 LinkEvent::Broken(_) => guard.on_implausible(true),
                 LinkEvent::Lost => guard.on_lost(),
             }
+            self.service.note_meter(self.link.is_waiting());
             self.chip.relay_on = self.service.tick(self.now_ms, false).relay_on;
             self.service.secure(self.now_ms);
         }
@@ -392,6 +393,60 @@ fn dimmed_and_half_wave_loads_stay_on() {
     stays_on("half wave", 60, 1, 1, |_| {
         Box::new(|t_ms| 8.0 * sine(t_ms).max(0.0))
     });
+}
+
+/// The network stack needs an erase while such a load runs. Odd readings are
+/// part of it, but a moment comes long before the relay would open for it.
+#[test]
+fn an_erase_finds_its_moment_under_every_healthy_load() {
+    let mut longest_ms = 0;
+    let mut check = |name: &str, load: Load| {
+        let mut bench = Bench::on(load);
+        bench.run(12_000);
+        for _ in 0..4 {
+            let start_ms = bench.now_ms;
+            while !bench.service.allows(bench.now_ms, FlashWork::EraseNow) {
+                bench.run(10);
+                assert!(bench.chip.relay_on, "{name}");
+            }
+            longest_ms = longest_ms.max(bench.now_ms - start_ms);
+            // The erase: the load goes on, the interrupt does not.
+            for _ in 0..80 {
+                bench.chip.run_10_ms();
+            }
+            bench.now_ms += 800;
+            assert_eq!(bench.opens_within(3_170), None, "{name}");
+        }
+    };
+    check("12 A", Box::new(|t_ms| 12.0 * sine(t_ms)));
+    check("15.8 A", Box::new(|t_ms| 15.8 * sine(t_ms)));
+    check("half wave", Box::new(|t_ms| 20.0 * sine(t_ms).max(0.0)));
+    for (period_ms, on_ms) in [
+        (130, 60),
+        (250, 200),
+        (500, 400),
+        (1_000, 100),
+        (1_000, 400),
+        (1_000, 800),
+        (2_000, 400),
+        (2_000, 1_600),
+        (3_200, 2_400),
+        (7_000, 3_000),
+        (40_000, 33_000),
+    ] {
+        for phase_ms in (0..period_ms).step_by(period_ms as usize / 10) {
+            check(
+                &format!("{on_ms} ms in {period_ms} ms, phase {phase_ms} ms"),
+                pulsed(
+                    15.0,
+                    f64::from(period_ms),
+                    f64::from(on_ms),
+                    f64::from(phase_ms),
+                ),
+            );
+        }
+    }
+    assert!(longest_ms < 22_000, "{longest_ms}");
 }
 
 /// RMS current and power read zero while the load draws 20 A. The relay opens

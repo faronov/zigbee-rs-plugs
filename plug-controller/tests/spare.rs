@@ -7,13 +7,15 @@ use std::collections::VecDeque;
 
 use bl0942::{Calibration, Link, LinkEvent, Port, PortError};
 use common::*;
+use embedded_storage::nor_flash::NorFlash;
 use zigbee_plug_controller::{
-    ControlService, ENERGY_STEP_UWH, FlashWork, MainLoopState, PlugState, StartUp, StateLog,
-    Stored, StoredRelay,
+    ControlService, ENERGY_STEP_UWH, FlashWork, PlugState, StartUp, StateLog, Stored, StoredRelay,
 };
 use zigbee_plug_core::{Fault, ProtectionConfig, Reading, RetainedMark, StartupCause};
 
 const LONG: u32 = 20_000;
+/// Sectors of the plug state on the TLSR8258.
+const RING: usize = 8;
 const ERASES: [FlashWork; 3] = [
     FlashWork::EraseAhead,
     FlashWork::EraseSoon,
@@ -106,19 +108,74 @@ fn a_closed_relay_allows_an_erase_only_right_after_a_reading_and_when_it_is_need
 }
 
 #[test]
-fn a_high_load_delays_an_erase_that_is_needed_now_for_15_s() {
+fn a_high_load_delays_the_search_for_15_s_but_not_a_waiting_store() {
     let mut plug = Plug::on_for(LONG);
     plug.meter = Meter::Reads(HIGH);
     plug.run(1_000);
-    let (waited_ms, relay_on) = wait_for(&mut plug, FlashWork::EraseNow);
-    assert!((15_000..=16_000).contains(&waited_ms) && relay_on);
-    // The next one waits again.
-    let (waited_ms, _) = wait_for(&mut plug, FlashWork::EraseNow);
-    assert!((15_000..=16_000).contains(&waited_ms));
+    for _ in 0..3 {
+        // Each search waits anew.
+        let (waited_ms, relay_on) = wait_for(&mut plug, FlashWork::EraseSoon);
+        assert!((15_000..=16_000).contains(&waited_ms) && relay_on);
+        plug.run(500);
+        let (waited_ms, relay_on) = wait_for(&mut plug, FlashWork::EraseNow);
+        assert!(waited_ms <= 1_000 && relay_on);
+    }
     for _ in 0..4_000 {
+        plug.interrupt();
+        assert!(!plug.service.allows(plug.now_ms, FlashWork::EraseAhead));
+    }
+}
+
+/// What the meter said with the relay open says nothing about the load. The
+/// first reading that can count is taken a second after the relay closed.
+#[test]
+fn a_reading_from_before_the_relay_closed_allows_no_erase() {
+    for phase_ms in (0..1_000).step_by(10) {
+        let mut plug = Remains::new_plug().start();
+        plug.main_loop = false;
+        plug.run(3_000 + phase_ms);
+        let _ = plug.command(true);
+        while !plug.relay_on() {
+            plug.interrupt();
+        }
+        let closed_ms = plug.now_ms;
+        plug.meter = Meter::Reads(HIGH);
+        let mut first_ms = None;
+        for _ in 0..300 {
+            for work in [FlashWork::EraseSoon, FlashWork::EraseNow] {
+                if plug.service.allows(plug.now_ms, work) {
+                    first_ms.get_or_insert(plug.now_ms - closed_ms);
+                    assert_eq!(work, FlashWork::EraseNow, "a high load");
+                }
+            }
+            plug.interrupt();
+        }
+        let first_ms = first_ms.unwrap();
+        assert!(
+            (1_000..=2_000).contains(&first_ms),
+            "{phase_ms}: {first_ms}"
+        );
+    }
+}
+
+/// The background search never opens the relay, and the time it has searched
+/// counts for a store that has to wait after all.
+#[test]
+fn a_search_in_the_background_has_no_deadline() {
+    let mut plug = Plug::on_for(LONG);
+    plug.meter = Meter::Reads(Reading {
+        suspect: true,
+        ..HIGH
+    });
+    plug.run(1_000);
+    for _ in 0..10_000 {
         plug.interrupt();
         assert!(!plug.service.allows(plug.now_ms, FlashWork::EraseSoon));
     }
+    assert!(plug.relay_on());
+    plug.meter = Meter::Reads(HIGH);
+    let (waited_ms, relay_on) = wait_for(&mut plug, FlashWork::EraseNow);
+    assert!(waited_ms <= 1_000 && relay_on);
 }
 
 /// The relay opens before anything is erased, whatever is wrong and however
@@ -174,7 +231,7 @@ fn after_30_s_without_a_moment_the_relay_opens_for_the_erase() {
 #[test]
 fn a_page_never_costs_a_byte_of_the_meter() {
     const BYTE_US: u32 = 2_083;
-    const PAGE_US: u32 = 7_000;
+    const PAGE_US: u32 = 10_000;
 
     #[derive(Default)]
     struct Uart {
@@ -240,147 +297,87 @@ fn a_page_never_costs_a_byte_of_the_meter() {
 
 // --- The plug state ---------------------------------------------------------
 
-#[test]
-fn every_mark_of_a_sector_comes_back_and_the_next_record_follows() {
-    let flash = ByteFlash(Flash::new(Nor::new()));
-    let open =
-        |flash: &ByteFlash| StateLog::open(ByteFlash(Flash::new(flash.0.content()))).unwrap();
-    let mut log = StateLog::open(flash.clone()).unwrap();
-    log.make_room().unwrap();
-    assert!(log.store(state(5)).unwrap());
-    let mut marks = 0;
-    while log.count_energy().unwrap() {
-        marks += 1;
-        let expected = state(5 + marks * ENERGY_STEP_UWH);
-        assert_eq!(*log.state(), expected);
-        if marks % 13 == 0 || marks < 500 {
-            let mut next = open(&flash);
-            assert_eq!(*next.state(), expected, "{marks}");
-            // A record right after them, and still the same after it.
-            if next.store(state(77)).unwrap() {
-                assert_eq!(next.state().energy_uwh, 77);
-            }
-        }
-    }
-    assert_eq!(marks, 127 * 224);
-    assert!(log.is_almost_full() && !log.has_room());
-    assert!(!log.store(state(6)).unwrap(), "no erase on its own");
-    assert_eq!(flash.0.content().erases, 1);
-}
-
-#[test]
-fn words_that_can_be_programmed_once_count_seven_steps_a_slot() {
-    let flash = Flash::new(Nor::new());
-    let mut log = StateLog::open(flash.clone()).unwrap();
-    log.make_room().unwrap();
-    assert!(log.store(state(5)).unwrap());
-    let mut marks = 0;
-    while log.count_energy().unwrap() {
-        marks += 1;
-        let next = StateLog::open(Flash::new(flash.content())).unwrap();
-        assert_eq!(next.state().energy_uwh, 5 + marks * ENERGY_STEP_UWH);
-    }
-    assert_eq!(marks, 127 * 7);
-}
-
-/// Cut anywhere in a mark, in the record after some marks, and in the erase of
-/// the other sector: the energy is never more than one step off, the relay
-/// state stays, and everything goes on.
-#[test]
-fn a_power_cut_costs_at_most_one_step() {
-    for marks in [0u64, 1, 7, 8, 223, 224, 225] {
-        for work in 0..3 {
-            for steps in 0.. {
-                let flash = ByteFlash(Flash::new(Nor::new()));
-                let mut log = StateLog::open(flash.clone()).unwrap();
-                log.make_room().unwrap();
-                assert!(log.store(state(0)).unwrap());
-                for _ in 0..marks {
-                    assert!(log.count_energy().unwrap());
-                }
-                flash.0.cut_after(steps);
-                let done = match work {
-                    0 => log.count_energy().is_ok(),
-                    1 => log.store(state(marks * ENERGY_STEP_UWH + 9)).is_ok(),
-                    _ => log.make_room().is_ok(),
-                };
-                let mut next = StateLog::open(ByteFlash(Flash::new(flash.0.content()))).unwrap();
-                let found = *next.state();
-                assert_eq!(found.relay, StoredRelay::Closed);
-                assert_eq!(found.fault, None);
-                let steps_found = found.energy_uwh / ENERGY_STEP_UWH;
-                assert!((marks..=marks + 1).contains(&steps_found), "{found:?}");
-                // A withdrawal and a new record still work.
-                next.withdraw_relay().unwrap();
-                next.make_room().unwrap();
-                assert!(next.store(state(1)).unwrap());
-                if done {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// A load that is never switched off, with one pass of the main loop for every
-/// 10 Wh. Returns the counted energy when the flash first falls behind.
-fn months(reading: Reading, limit_kwh: u64) -> (u64, usize) {
-    let flash = Flash::new(Nor::new());
-    let mut service = ControlService::start(
+/// A load that is never switched off, second by second. Returns the
+/// erases of the most worn sector, and how far the stored energy ever was behind.
+fn run_for_days(watts: u32, days: u32) -> (usize, u64) {
+    let flash = Flash::new(Nor::with_sectors(RING));
+    let mut plug = Plug::on_for(LONG);
+    let reading = Reading {
+        current_ma: watts * 1_000 / 230,
+        active_power_mw: watts as i32 * 1_000,
+        ..GOOD
+    };
+    plug.service = ControlService::start(
         ProtectionConfig::DEFAULT,
-        ByteFlash(flash.clone()),
+        flash.clone(),
         StartupCause::PowerOn,
-        0,
+        plug.now_ms,
     )
     .unwrap();
-    let mut now_ms = 0;
-    let mut second = |service: &mut ControlService<ByteFlash>| {
-        now_ms += 1_000;
-        service.guard_mut().on_reading(now_ms, reading);
-        let _ = service.tick(now_ms, false);
-        service.secure(now_ms);
-        service.note_main_loop(now_ms);
-        now_ms
-    };
-    for _ in 0..3 {
-        second(&mut service);
+    plug.meter = Meter::Reads(reading);
+    plug.run(4_000);
+    let _ = plug.command(true);
+    plug.run(LONG);
+    flash.0.borrow_mut().wear.fill(0);
+    let mut behind_uwh = 0;
+    for _ in 0..days * 86_400 {
+        plug.now_ms += 990 - plug.now_ms % 1_000;
+        plug.interrupt();
+        plug.main_state.energy_uwh += u64::from(watts) * 1_000_000 / 3_600;
+        plug.main_pass();
+        assert!(plug.relay_on());
+        behind_uwh = behind_uwh.max(plug.main_state.energy_uwh - plug.service.stored().energy_uwh);
     }
-    let _ = service.exchange_relay(3_000, Some(true));
-    let mut energy_uwh = 0;
-    let erases = flash.content().erases;
-    while energy_uwh < limit_kwh * 1_000_000_000 {
-        let now_ms = second(&mut service);
-        if energy_uwh > 0 {
-            assert!(service.guard().relay_on());
-        }
-        energy_uwh += ENERGY_STEP_UWH;
-        let state = MainLoopState {
-            start_up: StartUp::Previous,
-            energy_uwh,
-        };
-        let stored = service.store(now_ms, state, false).unwrap();
-        if stored == Stored::NoRoom && !service.allows(now_ms, FlashWork::EraseSoon) {
-            break;
-        }
-        let _ = service.make_room(now_ms, false).unwrap();
-        assert!(energy_uwh - service.stored().energy_uwh <= 9 * ENERGY_STEP_UWH);
-        assert!(
-            !service.guard().is_settled(now_ms) || service.stored().restores() || now_ms < 60_000
-        );
-    }
-    (energy_uwh / 1_000_000_000, flash.content().erases - erases)
+    assert!(plug.service.stored().restores());
+    let worst = flash.content().wear.into_iter().max().unwrap();
+    (worst, behind_uwh)
 }
 
+/// Energy is stored for weeks under any load, and the flash lasts: 100,000
+/// erases of each of the eight sectors.
 #[test]
-fn a_low_load_is_counted_for_years_and_a_high_one_for_560_kwh() {
-    // 1 kW for four months: a sector for every 284 kWh.
-    let (kwh, erases) = months(GOOD, 3_000);
-    assert_eq!(kwh, 3_000);
-    assert!((9..=11).contains(&erases), "{erases}");
-    // Above half of the limit nothing is erased, and the relay stays closed.
-    let (kwh, erases) = months(HIGH, 3_000);
-    assert_eq!(erases, 0);
-    assert!((560..=569).contains(&kwh), "{kwh}");
+fn a_constant_load_is_counted_for_weeks_and_years_of_flash() {
+    for (watts, least_years) in [(3_680, 32), (1_840, 64), (100, 1_000)] {
+        let (erases, behind_uwh) = run_for_days(watts, 21);
+        let days = 21 * 100_000 / erases as u32;
+        assert!(days >= least_years * 365, "{watts} W: {} years", days / 365);
+        assert!(behind_uwh <= ENERGY_STEP_UWH + 2_100_000, "{behind_uwh}");
+    }
+}
+
+/// Nothing is consumed: nothing is written, with the relay closed, open, or
+/// without a meter, and however long the plug runs.
+#[test]
+fn nothing_is_written_while_nothing_is_consumed() {
+    let idle = Reading {
+        current_ma: 0,
+        active_power_mw: 0,
+        ..GOOD
+    };
+    for (on, meter) in [
+        (true, Meter::Reads(idle)),
+        (false, Meter::Reads(idle)),
+        (false, Meter::Silent),
+    ] {
+        let mut plug = Plug::on_for(LONG);
+        plug.meter = Meter::Reads(idle);
+        plug.run(1_000);
+        let _ = plug.command(on);
+        plug.run(5_000);
+        plug.meter = meter;
+        plug.run(LONG);
+        let (settled, calls) = (plug.flash.content().bytes, plug.flash.writes());
+        for _ in 0..60 * 86_400 / 10 {
+            plug.now_ms += 990;
+            plug.interrupt();
+            if on {
+                assert!(plug.relay_on());
+            }
+            plug.main_pass();
+        }
+        assert!(plug.flash.content().bytes == settled);
+        assert_eq!(plug.flash.writes(), calls);
+    }
 }
 
 /// Both sectors are full and the load is high. What a restart must not find is
@@ -414,34 +411,63 @@ fn a_full_log_still_forbids_and_catches_up_when_the_relay_opens() {
     );
 }
 
-/// Every way to open the relay leaves the exact energy, once and not again and
-/// again.
+/// Every way to open the relay leaves the exact energy, also what the last
+/// second before it used, which only the next reading tells. Then it is over.
 #[test]
 fn the_energy_is_exact_after_the_relay_has_opened() {
-    let ways: [fn(&mut Plug); 3] = [
+    let ways: [fn(&mut Plug); 2] = [
         |plug| {
             let _ = plug.command(false);
         },
-        |plug| plug.meter = Meter::Reads(OVERLOAD),
-        |plug| plug.meter = Meter::Silent,
+        |plug| {
+            plug.meter = Meter::Reads(OVERLOAD);
+            while plug.relay_on() {
+                plug.run(10);
+            }
+        },
     ];
     for open in ways {
         let mut plug = Plug::on_for(LONG);
+        plug.run(550);
         plug.main_state.energy_uwh = 3_333_333;
         plug.run(LONG);
         assert_eq!(plug.service.stored().energy_uwh, 0, "less than one step");
         open(&mut plug);
+        plug.run(100);
+        // A record before the next reading does not end it.
+        assert!(plug.store_now());
+        assert_eq!(plug.service.stored().energy_uwh, 3_333_333);
+        plug.main_state.energy_uwh += 700_000;
         plug.run(30_000);
         assert!(!plug.relay_on());
-        assert_eq!(plug.service.stored().energy_uwh, 3_333_333);
-        // The counter creeps with the relay open. At most one record more.
+        assert_eq!(plug.service.stored().energy_uwh, 4_033_333);
+        // The counter creeps with the relay open.
         plug.main_state.energy_uwh += 5;
         plug.run(30_000);
-        let settled = *plug.service.stored();
-        plug.main_state.energy_uwh += 5;
-        plug.run(30_000);
-        assert_eq!(*plug.service.stored(), settled);
+        assert_eq!(plug.service.stored().energy_uwh, 4_033_333);
     }
+}
+
+/// The record at the opening finds no room. The request stays.
+#[test]
+fn the_exact_energy_waits_for_room() {
+    let mut plug = Plug::on_for(LONG);
+    plug.meter = Meter::Reads(HIGH);
+    plug.run(1_000);
+    while plug.store_now() {}
+    plug.main_state.energy_uwh = 777;
+    plug.main_loop = false;
+    let _ = plug.command(false);
+    plug.run(12_000);
+    for _ in 0..3 {
+        assert_eq!(
+            plug.service.store(plug.now_ms, plug.main_state, false),
+            Ok(Stored::NoRoom)
+        );
+    }
+    plug.main_loop = true;
+    plug.run(1_000);
+    assert_eq!(plug.service.stored().energy_uwh, 777);
 }
 
 /// A slot that a power cut left half written ends its sector, so the next
@@ -477,28 +503,79 @@ fn a_latched_fault_writes_no_record_after_record() {
     }
 }
 
-/// Cut at every step of a start after a hang: the erase that only makes room
-/// never delays the record that keeps the relay open.
+/// Cut at every step of a start after a hang, with room in the sector and with
+/// a full one: no erase begins while the flash still permits to close the relay.
 #[test]
 fn a_start_after_a_hang_withdraws_before_it_erases() {
-    let mut plug = Plug::on_for(LONG);
-    let mut remains = plug.reset();
-    remains.mark = RetainedMark::OTHER;
-    assert!(plug.power_cut().relay_after_start().0);
-    plug.main_loop = false;
-    for steps in 0.. {
-        let flash = Flash::new(remains.flash.clone());
-        flash.cut_after(steps);
-        let cause = RetainedMark::startup_cause(true, remains.mark);
-        let started = ControlService::start(ProtectionConfig::DEFAULT, flash.clone(), cause, 0);
-        let after = flash.content();
-        if after.erases > remains.flash.erases {
-            let log = StateLog::open(Flash::new(after.clone())).unwrap();
-            assert!(!log.state().restores(), "{steps}");
-        }
-        if flash.0.borrow().steps_left > 0 {
-            assert!(started.is_ok() && after.erases > remains.flash.erases);
-            break;
+    for full in [false, true] {
+        let mut plug = Plug::on_for(LONG);
+        while full && plug.store_now() {}
+        assert!(plug.service.stored().restores());
+        let mut remains = plug.reset();
+        remains.mark = RetainedMark::OTHER;
+        for steps in 0.. {
+            let flash = Flash::new(remains.flash.clone());
+            flash.cut_after(steps);
+            let cause = RetainedMark::startup_cause(true, remains.mark);
+            let started = ControlService::start(ProtectionConfig::DEFAULT, flash.clone(), cause, 0);
+            let after = flash.content();
+            if after.erases > remains.flash.erases {
+                let log = StateLog::open(Flash::new(after.clone())).unwrap();
+                assert!(!log.state().restores(), "{full} {steps}");
+            }
+            if flash.0.borrow().steps_left > 0 {
+                assert!(started.is_ok() && after.erases > remains.flash.erases);
+                break;
+            }
         }
     }
+}
+
+/// The flash refuses the withdrawal: then nothing is erased either.
+#[test]
+fn a_start_that_cannot_withdraw_does_not_erase() {
+    let mut plug = Plug::on_for(LONG);
+    while plug.store_now() {}
+    let mut remains = plug.reset();
+    remains.mark = RetainedMark::OTHER;
+    let flash = Flash::new(remains.flash.clone());
+    flash.go_wrong(Glitch::Refused, 0, usize::MAX);
+    let cause = RetainedMark::startup_cause(true, remains.mark);
+    // Reads work, or it would not start at all.
+    let service =
+        ControlService::start(ProtectionConfig::DEFAULT, flash.clone(), cause, 0).unwrap();
+    assert_eq!(service.guard().fault(), Some(Fault::Storage));
+    assert_eq!(flash.content().erases, remains.flash.erases);
+}
+
+/// Stock leaves its lock bits behind. The chip then ignores every write without
+/// a word; only reading back finds out.
+#[test]
+fn a_locked_chip_keeps_the_relay_open() {
+    let flash = Flash::new(Nor::new());
+    flash.go_wrong(Glitch::Locked, 0, usize::MAX);
+    let mut plug = Plug::start_on(flash, &Remains::new_plug(), Meter::Reads(GOOD));
+    assert_eq!(plug.service.guard().fault(), Some(Fault::Storage));
+    let _ = plug.command(true);
+    plug.press(100);
+    let _ = plug.command(true);
+    plug.run(30_000);
+    assert!(!plug.relay_on());
+}
+
+/// A constant in the flash is no source for a write on the TLSR8258.
+#[test]
+#[should_panic(expected = "not in SRAM")]
+fn the_flash_model_refuses_a_constant() {
+    static MARK: [u8; 4] = [0; 4];
+    let _ = Flash::new(Nor::new()).write(0, &MARK);
+}
+
+#[test]
+#[should_panic(expected = "programmed twice")]
+fn the_flash_model_programs_a_byte_once() {
+    let mut flash = ByteFlash(Flash::new(Nor::new()));
+    let (first, second) = ([0xFE], [0xFC]);
+    let _ = flash.write(9, &first);
+    let _ = flash.write(9, &second);
 }

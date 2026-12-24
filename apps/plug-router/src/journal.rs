@@ -78,6 +78,25 @@ impl<F: NorFlash, M: Moments, const SECTOR_SIZE: usize> Journal
     }
 }
 
+impl<F: NorFlash, M: Moments, const SECTOR_SIZE: usize>
+    Prepared<SecurityStateJournal<Sectors<F, M>, SECTOR_SIZE>>
+{
+    /// Once after a start, while the relay is open: find out where the newest
+    /// record is by writing it again, and erase the next sector. Without that the
+    /// first store might have to wait for an erase. A failure changes nothing that
+    /// was stored.
+    pub fn locate(&mut self) {
+        match self.load() {
+            Ok(Some(state)) => {
+                let _ = self.store(&state);
+            }
+            Ok(None) => self.0.sectors().note_empty(),
+            Err(_) => {}
+        }
+        self.prepare();
+    }
+}
+
 impl<F: NorFlash, M: Moments, const SECTOR_SIZE: usize> SecurityStateStore
     for Prepared<SecurityStateJournal<Sectors<F, M>, SECTOR_SIZE>>
 {
@@ -127,6 +146,23 @@ impl<F: NorFlash, M: Moments, const SECTOR_SIZE: usize> Journal
 
     fn sectors(&self) -> &Sectors<F, M> {
         self.storage()
+    }
+}
+
+#[cfg(feature = "router")]
+impl<F: NorFlash, M: Moments, const SECTOR_SIZE: usize>
+    Prepared<ChildTableJournal<Sectors<F, M>, SECTOR_SIZE>>
+{
+    /// As for the security journal.
+    pub fn locate(&mut self) {
+        match self.load() {
+            Ok(Some(table)) => {
+                let _ = self.store(&table);
+            }
+            Ok(None) => self.0.sectors().note_empty(),
+            Err(_) => {}
+        }
+        self.prepare();
     }
 }
 

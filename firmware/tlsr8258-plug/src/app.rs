@@ -162,13 +162,12 @@ fn build_app(
     meter: Bl0942Meter,
 ) -> &'static mut PlugApp {
     let layout = product::PRODUCT.flash;
+    let moments = AllowedMoments(TlsrLocalControl);
+    let mut children = Prepared::new(storage::child_table_store(children, layout, moments));
+    children.locate();
     let Ok(router) = ParentRouterApp::new(
         node,
-        PersistentChildren::new(Prepared::new(storage::child_table_store(
-            children,
-            layout,
-            AllowedMoments(TlsrLocalControl),
-        ))),
+        PersistentChildren::new(children),
         &ROUTER_POLICY,
         RouterParts::new(
             PlugStatus::new(TlsrLocalControl),
@@ -272,6 +271,7 @@ fn init() -> Pin<&'static mut impl Future> {
     {
         local_control::enter_fault()
     }
+    security.locate();
     let app = build_app(ZigbeeNode::new(device, security, profile), children, meter);
 
     let future = place(&FUTURE_SLOT, drive(app));

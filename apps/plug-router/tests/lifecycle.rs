@@ -383,7 +383,9 @@ impl MeterService for TestMeter {
     }
 
     fn take_sample(&mut self) -> Option<ElectricalSample> {
-        self.samples.pop_front()
+        let sample = self.samples.pop_front()?;
+        self.total_energy_uwh = self.total_energy_uwh.max(sample.total_energy_uwh);
+        Some(sample)
     }
 }
 
@@ -971,6 +973,35 @@ fn a_trip_is_stored_before_the_network_step_and_vetoes_every_on() {
     assert!(!attribute_on(&app));
 }
 
+/// The meter reports while the network step runs in which an Off arrives. The
+/// record of the open relay already holds that energy.
+#[test]
+fn the_record_at_the_opening_holds_the_newest_energy() {
+    joined_plug!(app, world);
+    command(&mut app, true);
+    settle(&mut app, &world);
+    assert!(world.relay_on());
+    for total_energy_uwh in [1_000, 2_000] {
+        app.meter_mut().samples.push_back(ElectricalSample {
+            voltage_mv: 230_000,
+            current_ma: 1_000,
+            active_power_mw: 230_000,
+            frequency_millihz: Some(50_000),
+            total_energy_uwh,
+        });
+    }
+    receive(
+        &mut app,
+        unicast(zigbee_zcl::ClusterId::ON_OFF.0, &[0x01, 0x44, 0x00]),
+    );
+    assert!(!world.relay_on());
+    let stored = world.stored();
+    assert_eq!(
+        (stored.relay, stored.energy_uwh),
+        (StoredRelay::Open, 2_000)
+    );
+}
+
 /// The setting a hub writes with a plain Write Attributes command.
 #[test]
 fn a_written_start_up_setting_survives_a_power_cut_and_decides() {
@@ -1016,6 +1047,7 @@ fn a_start_up_off_is_stored_before_the_next_network_step() {
         let state = MainLoopState {
             start_up: StartUp::Previous,
             energy_uwh: 0,
+            energy_is_measured: true,
         };
         assert_eq!(control.store(now_ms, state, true), Ok(Stored::Done));
     });
@@ -1040,6 +1072,7 @@ fn every_pass_prepares_the_next_sectors() {
         let state = MainLoopState {
             start_up: StartUp::Previous,
             energy_uwh,
+            energy_is_measured: true,
         };
         let stored = local.with_control(|control, now_ms| control.store(now_ms, state, true));
         assert_eq!(stored, Ok(Stored::Done));
@@ -1064,6 +1097,7 @@ fn a_factory_reset_waits_for_its_record() {
             let state = MainLoopState {
                 start_up: StartUp::On,
                 energy_uwh,
+                energy_is_measured: true,
             };
             control.store(now_ms, state, true)
         }) == Ok(Stored::Done)

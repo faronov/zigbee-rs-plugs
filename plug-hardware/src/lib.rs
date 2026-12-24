@@ -90,13 +90,15 @@ impl FlashRegion {
 pub struct FlashLayout {
     pub capacity: u32,
     pub firmware: FlashRegion,
+    /// Relay, fault, setting and energy. It takes most of the writes, so it is a
+    /// ring of eight sectors.
+    pub application_nv: FlashRegion,
     /// APS bindings, groups and application link keys. Without it a power cut
     /// loses direct bindings and groups; reports then go to the coordinator.
     pub aps_table_journal: FlashRegion,
     /// Green Power Proxy Table.
     pub gp_proxy_journal: FlashRegion,
     pub child_table_journal: FlashRegion,
-    pub application_nv: FlashRegion,
     pub security_journal: FlashRegion,
     /// Stock network storage, bootloader marker, pin configuration and
     /// per-device factory records. Never written; no accessor exists.
@@ -115,11 +117,11 @@ impl FlashLayout {
         if self.factory_data.end > self.capacity {
             return Err(LayoutError::OutsideFlash);
         }
-        if self.firmware.end > self.aps_table_journal.start
+        if self.firmware.end > self.application_nv.start
+            || self.application_nv.end > self.aps_table_journal.start
             || self.aps_table_journal.end > self.gp_proxy_journal.start
             || self.gp_proxy_journal.end > self.child_table_journal.start
-            || self.child_table_journal.end > self.application_nv.start
-            || self.application_nv.end > self.security_journal.start
+            || self.child_table_journal.end > self.security_journal.start
             || self.security_journal.end > self.factory_data.start
         {
             return Err(LayoutError::RegionOverlap);
@@ -139,11 +141,11 @@ impl FlashLayout {
 
 pub const TLSR8258_512K_LAYOUT: FlashLayout = FlashLayout {
     capacity: 0x0008_0000,
-    firmware: FlashRegion::new(0x0000_0000, 0x0006_C000),
+    firmware: FlashRegion::new(0x0000_0000, 0x0006_4000),
+    application_nv: FlashRegion::new(0x0006_4000, 0x0006_C000),
     aps_table_journal: FlashRegion::new(0x0006_C000, 0x0006_E000),
     gp_proxy_journal: FlashRegion::new(0x0006_E000, 0x0007_0000),
     child_table_journal: FlashRegion::new(0x0007_0000, 0x0007_2000),
-    application_nv: FlashRegion::new(0x0007_2000, 0x0007_4000),
     security_journal: FlashRegion::new(0x0007_4000, 0x0007_6000),
     stock_protected: None,
     factory_data: FlashRegion::new(0x0007_6000, 0x0007_8000),
@@ -151,11 +153,11 @@ pub const TLSR8258_512K_LAYOUT: FlashLayout = FlashLayout {
 
 pub const TLSR8258_1M_LAYOUT: FlashLayout = FlashLayout {
     capacity: 0x0010_0000,
-    firmware: FlashRegion::new(0x0000_0000, 0x0006_C000),
+    firmware: FlashRegion::new(0x0000_0000, 0x0006_4000),
+    application_nv: FlashRegion::new(0x0006_4000, 0x0006_C000),
     aps_table_journal: FlashRegion::new(0x0006_C000, 0x0006_E000),
     gp_proxy_journal: FlashRegion::new(0x0006_E000, 0x0007_0000),
     child_table_journal: FlashRegion::new(0x0007_0000, 0x0007_2000),
-    application_nv: FlashRegion::new(0x0007_2000, 0x0007_4000),
     security_journal: FlashRegion::new(0x0007_4000, 0x0007_6000),
     stock_protected: Some(FlashRegion::new(0x000D_8000, 0x000F_E000)),
     factory_data: FlashRegion::new(0x000F_E000, 0x0010_0000),
@@ -210,18 +212,19 @@ mod tests {
     fn known_layouts_are_non_overlapping() {
         for layout in [TLSR8258_512K_LAYOUT, TLSR8258_1M_LAYOUT] {
             assert_eq!(layout.validate(), Ok(()));
-            let journals = [
+            assert_eq!(layout.firmware.end, layout.application_nv.start);
+            assert_eq!(layout.application_nv.size(), 8 * 0x1000);
+            assert_eq!(layout.application_nv.end, layout.aps_table_journal.start);
+            for journal in [
                 layout.aps_table_journal,
                 layout.gp_proxy_journal,
                 layout.child_table_journal,
-                layout.application_nv,
                 layout.security_journal,
-            ];
-            assert_eq!(layout.firmware.end, journals[0].start);
-            for pair in journals.windows(2) {
-                assert_eq!(pair[0].end, pair[1].start);
+            ] {
+                assert_eq!(journal.size(), 0x2000);
             }
-            assert!(journals.iter().all(|journal| journal.size() == 0x2000));
+            // Outside the staging area of the stock bootloader.
+            assert!(layout.application_nv.end <= 0x7_0000);
         }
     }
 

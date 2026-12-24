@@ -66,6 +66,14 @@ impl<F: NorFlash, M: Moments> Sectors<F, M> {
         inner.is_newest = succeeded && (inner.is_newest || inner.wrote);
     }
 
+    /// The journal holds nothing. Its first record goes into the first sector.
+    pub fn note_empty(&self) {
+        let mut inner = self.0.borrow_mut();
+        // As if the second one were full.
+        inner.written = Some((1, F::ERASE_SIZE as u16));
+        inner.is_newest = true;
+    }
+
     /// Erase the sector that the journal needs next, if it is not ready and
     /// this is a good moment. For every pass of the main loop.
     pub fn prepare(&self) {

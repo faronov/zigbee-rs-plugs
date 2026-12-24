@@ -61,7 +61,7 @@ impl<P: Partition> PartitionFlash<P> {
     fn new(token: P, layout: FlashLayout) -> Self {
         assert!(layout.validate().is_ok());
         let region = P::region(layout);
-        assert!(region.size() == 2 * SECTOR_B);
+        assert!(region.size() >= 2 * SECTOR_B && region.size().is_multiple_of(SECTOR_B));
         // SAFETY: `layout.validate()` (asserted above, and const-asserted by
         // every product crate) proves the window lies inside the fitted
         // flash, after the firmware image and before the factory/calibration

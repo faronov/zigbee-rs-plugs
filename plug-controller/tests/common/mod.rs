@@ -29,6 +29,8 @@ pub enum Glitch {
     Unreadable,
     /// Writes are refused, as by a supply voltage check.
     Refused,
+    /// Writes and erases do nothing and report no error, as on a locked chip.
+    Locked,
     /// Writes clear so many bits and then report an error.
     Partial(usize),
 }
@@ -37,8 +39,13 @@ pub enum Glitch {
 #[derive(Clone)]
 pub struct Nor {
     pub bytes: Vec<u8>,
+    /// Bytes that a write has touched since the last erase, also with 0xFF.
+    pub programmed: Vec<bool>,
     pub steps_left: usize,
     pub erases: usize,
+    /// The same for each sector.
+    pub wear: Vec<usize>,
+    pub writes: usize,
     /// Calls so far, and those that go wrong.
     pub calls: usize,
     pub glitch: Option<(Range<usize>, Glitch)>,
@@ -46,10 +53,17 @@ pub struct Nor {
 
 impl Nor {
     pub fn new() -> Self {
+        Self::with_sectors(2)
+    }
+
+    pub fn with_sectors(count: usize) -> Self {
         Self {
-            bytes: vec![0xFF; 2 * SECTOR],
+            bytes: vec![0xFF; count * SECTOR],
+            programmed: vec![false; count * SECTOR],
             steps_left: usize::MAX,
             erases: 0,
+            wear: vec![0; count],
+            writes: 0,
             calls: 0,
             glitch: None,
         }
@@ -100,6 +114,12 @@ impl Flash {
         self.0.borrow_mut().glitch = None;
     }
 
+    /// Writes and erases so far.
+    pub fn writes(&self) -> (usize, usize) {
+        let nor = self.0.borrow();
+        (nor.writes, nor.erases)
+    }
+
     /// The content as the next start finds it.
     pub fn content(&self) -> Nor {
         self.0.borrow().powered()
@@ -124,7 +144,7 @@ impl ReadNorFlash for Flash {
     }
 
     fn capacity(&self) -> usize {
-        2 * SECTOR
+        self.0.borrow().bytes.len()
     }
 }
 
@@ -140,53 +160,66 @@ impl NorFlash for Flash {
             return Err(PowerCut);
         }
         nor.erases += 1;
+        nor.wear[from as usize / SECTOR] += 1;
+        if matches!(nor.glitch(), Some(Glitch::Locked)) {
+            return Ok(());
+        }
         for start in (from as usize..to as usize).step_by(256) {
             nor.step()?;
             nor.bytes[start..start + 256].fill(0xFF);
+            nor.programmed[start..start + 256].fill(false);
         }
         Ok(())
     }
 
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), PowerCut> {
         assert!(offset.is_multiple_of(4) && bytes.len().is_multiple_of(4));
-        let start = offset as usize;
-        assert!(
-            self.0.borrow().bytes[start..start + bytes.len()]
-                .iter()
-                .all(|byte| *byte == 0xFF),
-            "programmed twice"
-        );
         self.program(offset, bytes)
     }
 }
 
 impl Flash {
+    /// Every byte once, because no datasheet promises more, and from SRAM: the
+    /// TLSR8258 cannot read a constant from the flash that it programs.
     fn program(&self, offset: u32, bytes: &[u8]) -> Result<(), PowerCut> {
+        assert!(is_on_the_stack(bytes), "the source is not in SRAM");
         let nor = &mut *self.0.borrow_mut();
+        nor.writes += 1;
         if nor.steps_left == 0 {
             return Err(PowerCut);
         }
         let mut bits_left = match nor.glitch() {
             Some(Glitch::Refused) => return Err(PowerCut),
+            Some(Glitch::Locked) => return Ok(()),
             Some(Glitch::Partial(bits)) => bits,
             _ => usize::MAX,
         };
         let start = offset as usize;
+        for index in 0..bytes.len() {
+            assert!(!nor.programmed[start + index], "programmed twice");
+        }
         for (index, &value) in bytes.iter().enumerate() {
             for bit in 0..8 {
-                if nor.bytes[start + index] & !value & (1 << bit) != 0 {
+                if value & (1 << bit) == 0 {
                     bits_left = bits_left.checked_sub(1).ok_or(PowerCut)?;
                     nor.step()?;
+                    nor.programmed[start + index] = true;
                     nor.bytes[start + index] &= !(1 << bit);
                 }
             }
         }
+        nor.programmed[start..start + bytes.len()].fill(true);
         Ok(())
     }
 }
 
-/// The same flash as the TLSR8258 uses it: single bytes, which can be
-/// programmed again to clear more bits.
+/// Constants lie far away from the stack of a test thread, which has 2 MiB.
+fn is_on_the_stack(bytes: &[u8]) -> bool {
+    let here = 0u8;
+    (&raw const here).addr().abs_diff(bytes.as_ptr().addr()) < 2 << 20
+}
+
+/// The same flash as the TLSR8258 uses it, with single bytes.
 #[derive(Clone)]
 pub struct ByteFlash(pub Flash);
 
@@ -317,6 +350,7 @@ impl Plug {
             main_state: MainLoopState {
                 start_up,
                 energy_uwh: 0,
+                energy_is_measured: true,
             },
             mark: RetainedMark::OTHER,
             outputs: Outputs {

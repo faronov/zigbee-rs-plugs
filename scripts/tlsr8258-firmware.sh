@@ -379,22 +379,20 @@ verify_layout() {
     # Product-owned flash partitions (this script's addition over
     # zigbee-rs's tools/tlsr8258-firmware.sh, extended here for this product
     # family's child-table, application, and security journals.
-    # Five adjacent two-sector journals directly above the image.
-    local journal journal_start journal_end expected_start=$((0x6C000))
-    while read -r journal journal_start journal_end; do
-        if (( journal_start != expected_start || journal_end != expected_start + 0x2000 )); then
-            printf 'layout-check FAIL: %s journal is [0x%X..0x%X), expected [0x%X..0x%X)\n' \
-                "$journal" "$journal_start" "$journal_end" \
-                "$expected_start" "$((expected_start + 0x2000))" >&2
+    # The plug state's ring directly above the image, then the journals.
+    local journal journal_start journal_end want_start want_end
+    while read -r journal journal_start journal_end want_start want_end; do
+        if (( journal_start != want_start || journal_end != want_end )); then
+            printf 'layout-check FAIL: %s partition is [0x%X..0x%X), expected [0x%X..0x%X)\n' \
+                "$journal" "$journal_start" "$journal_end" "$want_start" "$want_end" >&2
             exit 1
         fi
-        expected_start=$((expected_start + 0x2000))
-    done < <(printf '%s %d %d\n' \
-        aps "$aps_nv_start" "$aps_nv_end" \
-        gp "$gp_nv_start" "$gp_nv_end" \
-        child "$child_nv_start" "$child_nv_end" \
-        app "$app_nv_start" "$app_nv_end" \
-        security "$security_nv_start" "$security_nv_end")
+    done < <(printf '%s %d %d %d %d\n' \
+        app "$app_nv_start" "$app_nv_end" $((0x64000)) $((0x6C000)) \
+        aps "$aps_nv_start" "$aps_nv_end" $((0x6C000)) $((0x6E000)) \
+        gp "$gp_nv_start" "$gp_nv_end" $((0x6E000)) $((0x70000)) \
+        child "$child_nv_start" "$child_nv_end" $((0x70000)) $((0x72000)) \
+        security "$security_nv_start" "$security_nv_end" $((0x74000)) $((0x76000)))
     if (( security_nv_end > factory_data_start )); then
         printf 'layout-check FAIL: security journal ends at 0x%X, after factory data starts at 0x%X\n' \
             "$security_nv_end" "$factory_data_start" >&2
@@ -417,9 +415,9 @@ verify_layout() {
 
     local size
     size=$(wc -c < "$bin" | tr -d ' ')
-    if (( size >= aps_nv_start )); then
-        printf 'layout-check FAIL: image is %d bytes, must end before the APS-table journal at 0x%X\n' \
-            "$size" "$aps_nv_start" >&2
+    if (( size >= app_nv_start )); then
+        printf 'layout-check FAIL: image is %d bytes, must end before the plug state at 0x%X\n' \
+            "$size" "$app_nv_start" >&2
         exit 1
     fi
 
@@ -428,7 +426,7 @@ verify_layout() {
     local static_ram=$((rf_dma_end - 0x840000))
     local spare_ram=$((svc_guard_start - 0x1000 - rf_dma_end))
     printf 'layout-check OK (EXPERIMENTAL, not hardware-proven): image=%d B journals=[0x%X..0x%X) factory_data=[0x%X..0x%X) capacity=0x%X ram_code=%d B static_ram=%d B spare_ram=%d B svc_stack=%d B rf_dma=[0x%X..0x%X)\n' \
-        "$size" "$aps_nv_start" "$security_nv_end" "$factory_data_start" "$factory_data_end" \
+        "$size" "$app_nv_start" "$security_nv_end" "$factory_data_start" "$factory_data_end" \
         "$flash_capacity" "$((ramcode_end - ramcode_start))" "$static_ram" "$spare_ram" \
         "$((svc_top - svc_bottom))" "$rf_dma_start" "$rf_dma_end"
 
@@ -441,7 +439,7 @@ verify_layout() {
     if [[ -n "$json_out" ]]; then
         local sha
         sha="$(sha256_of "$bin")"
-        local headroom=$((aps_nv_start - size))
+        local headroom=$((app_nv_start - size))
         cat >"$json_out" <<EOF
 {
   "experimental": true,
@@ -449,12 +447,12 @@ verify_layout() {
   "product": "$feature",
   "layout": "$layout",
   "image_bytes": $size,
-  "budget_bytes": $aps_nv_start,
+  "budget_bytes": $app_nv_start,
   "headroom_bytes": $headroom,
   "aps_nv": ["0x$(printf '%X' "$aps_nv_start")", "0x$(printf '%X' "$aps_nv_end")"],
   "gp_nv": ["0x$(printf '%X' "$gp_nv_start")", "0x$(printf '%X' "$gp_nv_end")"],
   "child_nv": ["0x$(printf '%X' "$child_nv_start")", "0x$(printf '%X' "$child_nv_end")"],
-  "app_nv_start": "0x$(printf '%X' "$app_nv_start")",
+  "app_nv": ["0x$(printf '%X' "$app_nv_start")", "0x$(printf '%X' "$app_nv_end")"],
   "security_nv": ["0x$(printf '%X' "$security_nv_start")", "0x$(printf '%X' "$security_nv_end")"],
   "factory_data": ["0x$(printf '%X' "$factory_data_start")", "0x$(printf '%X' "$factory_data_end")"],
   "flash_capacity": "0x$(printf '%X' "$flash_capacity")",
@@ -466,7 +464,7 @@ verify_layout() {
 }
 EOF
         printf 'size-json written: %s (image=%d B budget=%d B headroom=%d B sha256=%s)\n' \
-            "$json_out" "$size" "$aps_nv_start" "$headroom" "$sha"
+            "$json_out" "$size" "$app_nv_start" "$headroom" "$sha"
     fi
 }
 

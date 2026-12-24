@@ -21,7 +21,7 @@ use zigbee_plug_core::{Fault, ProtectionConfig, SafetyGuard, StartupCause};
 use crate::button::{ButtonAction, ButtonGesture, button_action};
 use crate::indicator::{NetworkStatus, status_led_on};
 use crate::liveness::MainLoopHeartbeat;
-use crate::state_log::{ENERGY_STEP_UWH, PlugState, StartUp, StateLog, StorageError, StoredRelay};
+use crate::state_log::{PlugState, StartUp, StateLog, StorageError, StoredRelay};
 
 pub const BUTTON_DEBOUNCE_MS: u32 = 30;
 /// Hold time for pairing or a factory reset.
@@ -40,19 +40,19 @@ pub const ORDINARY_INTERVAL_MS: u32 = 10_000;
 /// The flash can be busy with the main loop for a moment.
 const SECURE_RETRY_MS: u32 = 500;
 /// With the relay closed a sector erase must start this soon after a reading.
-/// The next request is then at least 700 ms away, and an erase takes less.
+/// The next request is then more than 800 ms away, and an erase takes less.
 const ERASE_AFTER_READING_MS: u32 = 100;
-/// How long an erase that is needed now waits for a low load.
+/// A record that only brings the energy up to date comes after this much.
+pub const ENERGY_STEP_UWH: u64 = 10_000_000;
+/// How long an erase that is needed soon waits for a low load.
 const ERASE_LOW_LOAD_WAIT_MS: u32 = 15_000;
 /// How long it waits at all before the relay opens for it.
 const ERASE_WAIT_MS: u32 = 30_000;
-/// So many energy steps behind, one exact record replaces them.
-const MAX_COUNTED_STEPS: u64 = 8;
 
 /// What the main loop wants to do with the flash while the interrupt waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashWork {
-    /// Program one page, up to 7 ms with the look at the supply.
+    /// Program one page, up to 9 ms.
     Page,
     /// Erase one sector, up to 0.8 s, long before it is needed.
     EraseAhead,
@@ -66,7 +66,7 @@ pub enum FlashWork {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Stored {
-    /// Nothing is left to store.
+    /// Nothing is left to store that cannot wait for the next pass.
     Done,
     /// The meter is answering. Try again: this ends within 0.2 s.
     MeterAnswers,
@@ -90,6 +90,9 @@ pub struct Outputs {
 pub struct MainLoopState {
     pub start_up: StartUp,
     pub energy_uwh: u64,
+    /// `energy_uwh` includes the reading that
+    /// [showed the relay as it is](SafetyGuard::is_measured).
+    pub energy_is_measured: bool,
 }
 
 pub struct ControlService<F> {
@@ -110,11 +113,16 @@ pub struct ControlService<F> {
     log: StateLog<F>,
     watchdog_resets: u8,
     stored_ms: u32,
+    /// The relay was closed since the last record of the energy, or that record
+    /// came before the meter had shown the relay open.
+    energy_due: bool,
     /// Since when an inhibit waits to be written.
     unsecured_ms: Option<u32>,
     /// A request to the meter is not answered yet.
     meter_answers: bool,
-    /// Since when a [`FlashWork::EraseNow`] waits.
+    /// Since when a [`FlashWork::EraseSoon`] looks for a moment.
+    erase_sought_ms: Option<u32>,
+    /// Since when a [`FlashWork::EraseNow`] keeps the main loop waiting.
     erase_waits_ms: Option<u32>,
 }
 
@@ -153,16 +161,20 @@ impl<F: NorFlash> ControlService<F> {
             None if permitted && state.restores() => guard.restore(now_ms),
             None => {}
         }
+        // First of all, in place: an erase takes long, and a power cut in it must
+        // not find a permit that is not valid any more.
+        let is_withdrawn =
+            state.restores() || !log.state().restores() || log.withdraw_relay().is_ok();
         let is_stored = (state == *log.state() && log.is_written())
             || log.store(state) == Ok(true)
-            || (log.make_room().is_ok() && log.store(state) == Ok(true));
+            || (is_withdrawn && log.make_room().is_ok() && log.store(state) == Ok(true));
         if !is_stored {
             // The interrupt keeps trying to store this.
             guard.latch(Fault::Storage);
         }
         // The relay is open and nothing runs yet: the best time of all for an
         // erase. A failure shows when a record needs the room.
-        if !log.has_room() {
+        if is_stored && !log.has_room() {
             let _ = log.make_room();
         }
         Ok(Self {
@@ -178,8 +190,10 @@ impl<F: NorFlash> ControlService<F> {
             watchdog_resets: state.watchdog_resets,
             log,
             stored_ms: now_ms.wrapping_sub(ORDINARY_INTERVAL_MS),
+            energy_due: false,
             unsecured_ms: None,
             meter_answers: false,
+            erase_sought_ms: None,
             erase_waits_ms: None,
         })
     }
@@ -284,10 +298,19 @@ impl<F: NorFlash> ControlService<F> {
     /// erased with the relay open, or, once it is getting urgent, right after a
     /// reading in which nothing was wrong and the load was low.
     ///
-    /// [`FlashWork::EraseNow`] waits for the low load only for 15 s. A limit
-    /// that is exceeded never lets it through: the relay opens first. If no
-    /// moment comes in 30 s, the relay opens for the erase.
+    /// After 15 s any current inside the limits is good enough, and for
+    /// [`FlashWork::EraseNow`] at once: the network waits for it. A limit that is
+    /// exceeded never lets an erase through: the relay opens first. If
+    /// [`FlashWork::EraseNow`] finds no moment in 30 s, the relay opens for it.
     pub fn allows(&mut self, now_ms: u32, work: FlashWork) -> bool {
+        let any_load = match work {
+            FlashWork::EraseNow => true,
+            FlashWork::EraseSoon => {
+                now_ms.wrapping_sub(*self.erase_sought_ms.get_or_insert(now_ms))
+                    >= ERASE_LOW_LOAD_WAIT_MS
+            }
+            FlashWork::Page | FlashWork::EraseAhead => false,
+        };
         let waited_ms = match work {
             FlashWork::EraseNow => now_ms.wrapping_sub(*self.erase_waits_ms.get_or_insert(now_ms)),
             _ => 0,
@@ -302,14 +325,13 @@ impl<F: NorFlash> ControlService<F> {
             && if self.guard.relay_on() {
                 work != FlashWork::EraseAhead
                     && self.guard.has_just_read(now_ms, ERASE_AFTER_READING_MS)
-                    && (self.guard.is_load_low() || waited_ms >= ERASE_LOW_LOAD_WAIT_MS)
+                    && (any_load || self.guard.is_load_low())
             } else {
                 true
             };
         if allowed {
-            if work == FlashWork::EraseNow {
-                self.erase_waits_ms = None;
-            }
+            self.erase_sought_ms = None;
+            self.erase_waits_ms = None;
         } else if waited_ms >= ERASE_WAIT_MS && self.guard.relay_on() {
             self.guard.latch(Fault::Storage);
         }
@@ -351,15 +373,16 @@ impl<F: NorFlash> ControlService<F> {
         }
     }
 
-    /// The main loop's turn to store: a new record for every change, and a mark
-    /// for every 10 Wh. `at_once` ignores the interval between ordinary changes.
+    /// The main loop's turn to store: a new record for every change, for the
+    /// energy once the relay is open, and for every 10 Wh, at most every 10 s.
+    /// `at_once` ignores that interval.
     ///
     /// Only a change that lets a restart close the relay waits for that
     /// interval. One that forbids it is stored now, for example the setting
     /// "off".
     ///
     /// Without room for a record nothing is lost but the energy since the last
-    /// mark: what a restart must not find any more is withdrawn at once.
+    /// one: what a restart must not find any more is withdrawn at once.
     ///
     /// A failure is fatal for the caller, so it opens the relay, and
     /// [`secure`](Self::secure) withdraws whatever the failed append left behind.
@@ -398,45 +421,46 @@ impl<F: NorFlash> ControlService<F> {
             || (fault.is_some() && fault != stored.fault)
             || (stored.restores() && !state.restores())
             || state.watchdog_resets != stored.watchdog_resets;
-        // Every way to open the relay changes one of these, so the exact energy
-        // follows.
-        let changed =
-            relay != stored.relay || fault != stored.fault || state.start_up != stored.start_up;
-        let age_ms = now_ms.wrapping_sub(self.stored_ms);
+        let relay_on = self.guard.relay_on();
+        self.energy_due |= relay_on;
         let behind_uwh = state.energy_uwh.saturating_sub(stored.energy_uwh);
-        let exact = urgent
-            || (changed && age_ms >= ORDINARY_INTERVAL_MS)
-            || behind_uwh > MAX_COUNTED_STEPS * ENERGY_STEP_UWH;
-        if !exact && behind_uwh < ENERGY_STEP_UWH {
+        let changed = relay != stored.relay
+            || fault != stored.fault
+            || state.start_up != stored.start_up
+            || behind_uwh >= ENERGY_STEP_UWH
+            || (self.energy_due && !relay_on && behind_uwh != 0);
+        let age_ms = now_ms.wrapping_sub(self.stored_ms);
+        if !urgent && (!changed || age_ms < ORDINARY_INTERVAL_MS) {
             return Ok(Stored::Done);
         }
         if self.meter_answers {
-            return Ok(Stored::MeterAnswers);
+            // An ordinary record goes into the next pass.
+            return Ok(if urgent {
+                Stored::MeterAnswers
+            } else {
+                Stored::Done
+            });
         }
         let forbids = stored.restores() && !state.restores();
-        let result = self.append(state, exact, forbids);
+        let result = self.log.store(state).and_then(|is_stored| {
+            if is_stored {
+                return Ok(Stored::Done);
+            }
+            if forbids {
+                self.log.withdraw_relay()?;
+            }
+            Ok(Stored::NoRoom)
+        });
         match result {
-            Ok(Stored::Done) if exact => self.stored_ms = now_ms,
+            Ok(Stored::Done) => {
+                self.stored_ms = now_ms;
+                self.energy_due =
+                    relay_on || !(main_loop.energy_is_measured && self.guard.is_measured());
+            }
             Ok(_) => {}
             Err(_) => self.shut_down(now_ms),
         }
         result
-    }
-
-    /// A mark, or a record if it has to be exact or no mark fits.
-    fn append(
-        &mut self,
-        state: PlugState,
-        exact: bool,
-        forbids: bool,
-    ) -> Result<Stored, StorageError> {
-        if (!exact && self.log.count_energy()?) || self.log.store(state)? {
-            return Ok(Stored::Done);
-        }
-        if forbids {
-            self.log.withdraw_relay()?;
-        }
-        Ok(Stored::NoRoom)
     }
 
     /// Exchange the relay wish with the OnOff attribute.

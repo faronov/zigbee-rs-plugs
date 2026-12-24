@@ -176,6 +176,8 @@ async fn main(_spawner: Spawner) {
         platform::reset();
     }
 
+    security_store.locate();
+
     let node = ZigbeeNode::new(device, security_store, profile);
     let end_device: ProofEndDevice = AlwaysOnEndDeviceApp::new(
         node,

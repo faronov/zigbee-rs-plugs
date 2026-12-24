@@ -20,8 +20,8 @@ pub use button::{
 pub use indicator::{NetworkStatus, status_led_on};
 pub use liveness::{MAX_SILENCE_RELAY_CLOSED_MS, MAX_SILENCE_RELAY_OPEN_MS, MainLoopHeartbeat};
 pub use service::{
-    BUTTON_DEBOUNCE_MS, ControlService, FACTORY_RESET_HOLD_MS, FlashWork, HEALTHY_RUNNING_MS,
-    MAX_WATCHDOG_RESETS, MainLoopState, ORDINARY_INTERVAL_MS, Outputs, Stored,
+    BUTTON_DEBOUNCE_MS, ControlService, ENERGY_STEP_UWH, FACTORY_RESET_HOLD_MS, FlashWork,
+    HEALTHY_RUNNING_MS, MAX_WATCHDOG_RESETS, MainLoopState, ORDINARY_INTERVAL_MS, Outputs, Stored,
 };
 pub use spare::{Moments, Sectors};
-pub use state_log::{ENERGY_STEP_UWH, PlugState, StartUp, StateLog, StorageError, StoredRelay};
+pub use state_log::{PlugState, StartUp, StateLog, StorageError, StoredRelay};

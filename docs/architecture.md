@@ -125,7 +125,8 @@ The private core is the single implementation of:
 - the exchange between the ZCL OnOff attribute and the relay, both ways. A
   local change wins, and an On the guard refuses becomes Off;
 - `ControlService::store` before and after every network step: a changed relay
-  state, fault or setting, and a mark for every 10 Wh;
+  state, fault or setting, and the energy every 10 Wh. It takes the newest
+  reading first;
 - the erased sectors: `make_room` for the plug state and `SpareSector::prepare`
   for the journals of the network stack, in every pass;
 - the mandatory 100 ms On/Off tick;
@@ -179,7 +180,8 @@ SecurityStateJournal, ChildTableJournal      zigbee-runtime
 
 A new journal needs an implementation of `Journal`, which names its sectors, and
 its store trait on `Prepared`. The condition: after a successful store the last
-written sector holds everything that counts. For the rules see
+written sector holds everything that counts. `locate` runs once at every start,
+while the relay is open. For the rules see
 [`safety.md`](safety.md#flash-and-the-control-interrupt).
 
 `ControlService` owns the plug state's flash partition, so the interrupt and
@@ -228,11 +230,12 @@ Both 512 KiB and 1 MiB layouts use the same protected low-flash boundaries:
 
 | Range | Owner | Purpose |
 |---|---|---|
-| `0x00000..0x6C000` | Product firmware image | Image must end **strictly before** `0x6C000` |
+| `0x00000..0x64000` | Product firmware image | Image must end **strictly before** `0x64000` |
+| `0x64000..0x6C000` | Product persistence | Plug state (`StateLog`), a ring of eight sectors |
 | `0x6C000..0x6E000` | Product persistence | Reserved for APS bindings, groups and application link keys |
 | `0x6E000..0x70000` | Product persistence | Reserved for the Green Power Proxy Table |
 | `0x70000..0x72000` | Product persistence | Two-sector durable child-table journal |
-| `0x72000..0x74000` | Product persistence | Two-sector plug state (`StateLog`) |
+| `0x72000..0x74000` | - | Not used |
 | `0x74000..0x76000` | Product persistence | Zigbee credentials and crash-safe frame-counter bounds |
 
 Geometry-specific protected regions are:

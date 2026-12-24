@@ -104,14 +104,15 @@ The products reserve:
 
 | Range | Purpose |
 |---|---|
-| `0x00000..0x6C000` | firmware image budget |
+| `0x00000..0x64000` | firmware image budget |
+| `0x64000..0x6C000` | plug state: relay, fault, start-up setting, energy; eight sectors |
 | `0x6C000..0x6E000` | reserved: APS bindings, groups, application link keys |
 | `0x6E000..0x70000` | reserved: Green Power Proxy Table |
 | `0x70000..0x72000` | durable child-table journal |
-| `0x72000..0x74000` | plug state: relay, fault, start-up setting, energy |
+| `0x72000..0x74000` | not used |
 | `0x74000..0x76000` | credentials and crash-safe frame-counter bounds |
 
-The binary must end **strictly before** `0x6C000` (442,368 bytes). The linker
+The binary must end **strictly before** `0x64000` (409,600 bytes). The linker
 and build helper both enforce that boundary.
 
 On 1 MiB parts, `0xD8000..0xFE000` holds the stock network storage, pin
@@ -131,10 +132,10 @@ Local measurements of 2026-12-23 with zigbee-rs core `ebafbd9`,
 `tc32-1.98.1-20261003-31a272` and LLVM tail merging. Every entry passed all
 gates. They are build evidence, not release identifiers or hardware proof.
 
-| Product | Image | Headroom to `0x6C000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
+| Product | Image | Headroom to `0x64000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
 |---|---:|---:|---:|---:|---:|
-| `tz3000-w0qqde0g` | 311,276 B | 131,092 B | 3,268 B | 38,532 B | **1,340 B** |
-| `tz3000-gjnozsaz-1m` | 311,276 B | 131,092 B | 3,268 B | 38,532 B | **1,340 B** |
+| `tz3000-w0qqde0g` | 311,912 B | 97,688 B | 3,268 B | 38,540 B | **1,332 B** |
+| `tz3000-gjnozsaz-1m` | 311,912 B | 97,688 B | 3,268 B | 38,540 B | **1,332 B** |
 
 Static RAM counts from `0x840000` and includes the RAM code, the 2,304 B
 instruction cache, all long-lived objects and the radio DMA buffers. Above it
@@ -226,7 +227,7 @@ The linked-image gate proves that every product image contains:
 `scripts/tlsr8258-firmware.sh` also fails the build if the SRAM-resident flash
 routines call into flash, if less than 4 KiB separates static RAM from the
 stack guard, or if a statically analyzed call chain outgrows its budget. The
-worst chain is 13,768 B of the 20,480 B stack, and 572 B of the 1 KiB interrupt
+worst chain is 13,816 B of the 20,480 B stack, and 564 B of the 1 KiB interrupt
 stack, including the flash voltage guard. This is a static bound; no
 stack-paint measurement exists.
 

@@ -1,9 +1,10 @@
 //! Shared TLSR8258 flash-partition and Zigbee persistence wiring.
 //!
 //! Every TLSR8258 smart-plug product in this workspace shares the partition
-//! boundaries recorded in [`zigbee_plug_hardware::FlashLayout`]: five
+//! boundaries recorded in [`zigbee_plug_hardware::FlashLayout`]: the plug
+//! state's eight-sector ring directly above the firmware image, and four
 //! two-sector journals (APS tables, Green Power Proxy Table, child table,
-//! application NV, security counters) directly above the firmware image. This
+//! security counters). This
 //! crate turns that shared catalog into one reusable, type-safe mechanism
 //! instead of duplicating near-identical `NorFlash` wrappers per product.
 //!
@@ -203,7 +204,7 @@ mod tests {
         assert_eq!(checked_partition_offset(u32::MAX, 4096, 1, 1), None);
     }
 
-    /// Assert that `needle` (an assignment like `_app_nv_start_ = 0x72000;`)
+    /// Assert that `needle` (an assignment like `_app_nv_start_ = 0x64000;`)
     /// appears verbatim in `script`. Kept deliberately dumb (substring, not
     /// a linker-script parser) so it fails loudly and specifically the
     /// moment either side drifts, without pulling in a parsing dependency.
@@ -253,7 +254,7 @@ mod tests {
                 }
                 None => assert!(!script.contains("_stock_protected_")),
             }
-            assert!(script.contains("ASSERT(_bin_size_ < _aps_nv_start_"));
+            assert!(script.contains("ASSERT(_bin_size_ < _app_nv_start_"));
             // The router stack and its margin are safety limits, not tunables.
             assert!(script.contains("_svc_stack_bottom = 0x0084AC00;"));
             assert!(script.contains("_min_static_gap_  = 4096;"));
@@ -291,8 +292,8 @@ mod tests {
             "scripts/tlsr8258-firmware.sh must label its output experimental"
         );
         assert!(
-            script.contains("if (( size >= aps_nv_start )); then"),
-            "the helper must reject an image ending at the first journal boundary"
+            script.contains("if (( size >= app_nv_start )); then"),
+            "the helper must reject an image ending at the plug state"
         );
     }
 }

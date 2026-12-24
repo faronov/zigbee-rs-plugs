@@ -18,18 +18,18 @@
  * A is the RAM-code preload size rounded up to 256 bytes.
  *
  * Flash partitions (`zigbee_plug_hardware::TLSR8258_1M_LAYOUT`):
- *   firmware              0x000000..0x06C000  (this script's FLASH region)
+ *   firmware              0x000000..0x064000  (this script's FLASH region)
+ *   application NV        0x064000..0x06C000  (plug state, ring of 8 sectors)
  *   APS-table journal     0x06C000..0x06E000  (bindings, groups, link keys)
  *   GP Proxy Table        0x06E000..0x070000  (Green Power Proxy Basic)
  *   child-table journal   0x070000..0x072000
- *   application NV        0x072000..0x074000  (product-owned log NV)
  *   security journal      0x074000..0x076000  (Zigbee security counters)
  *   stock records         0x0D8000..0x0FE000  (never written, see below)
  *   factory/read-only     0x0FE000..0x100000  (documented, not writable here)
  *   capacity              0x100000
  *
- * Every journal is two 4 KiB sectors. The firmware image must end strictly
- * before `_aps_nv_start_`.
+ * Every other journal is two 4 KiB sectors. The firmware image must end strictly
+ * before `_app_nv_start_`.
  *
  * `0xD8000..0xFE000` holds the stock firmware's network storage, bootloader
  * marker, pin configuration, per-device record and credentials. No product
@@ -37,7 +37,7 @@
  */
 MEMORY
 {
-    FLASH : ORIGIN = 0x00000000, LENGTH = 0x6C000
+    FLASH : ORIGIN = 0x00000000, LENGTH = 0x64000
     RAM   : ORIGIN = 0x00840000, LENGTH = 0x10000
 }
 
@@ -128,14 +128,14 @@ SECTIONS
 
     /* Product-owned flash partitions. Keep in sync with
      * `zigbee_plug_hardware::TLSR8258_1M_LAYOUT`. */
+    _app_nv_start_ = 0x64000;
+    _app_nv_end_ = 0x6C000;
     _aps_nv_start_ = 0x6C000;
     _aps_nv_end_ = 0x6E000;
     _gp_nv_start_ = 0x6E000;
     _gp_nv_end_ = 0x70000;
     _child_nv_start_ = 0x70000;
     _child_nv_end_ = 0x72000;
-    _app_nv_start_ = 0x72000;
-    _app_nv_end_ = 0x74000;
     _security_nv_start_ = 0x74000;
     _security_nv_end_ = 0x76000;
     /* Stock records: never written, see file header. */
@@ -171,17 +171,17 @@ SECTIONS
         _svc_stack_guard_start >= _rf_dma_end_ + _min_static_gap_ &&
         _svc_stack_guard_start >= _ebss + _min_static_gap_,
         "ERROR: less than 4 KiB between static RAM and the SVC stack guard");
-    _assert_image_below_aps_nv = ASSERT(_bin_size_ < _aps_nv_start_,
-        "ERROR: firmware image must end before the APS-table journal at 0x6C000");
+    _assert_image_below_app_nv = ASSERT(_bin_size_ < _app_nv_start_,
+        "ERROR: firmware image must end before the plug state at 0x64000");
     _assert_partitions_ordered = ASSERT(
-        _aps_nv_start_ <= _aps_nv_end_
+        _app_nv_start_ <= _app_nv_end_
+        && _app_nv_end_ == _aps_nv_start_
+        && _aps_nv_start_ <= _aps_nv_end_
         && _aps_nv_end_ == _gp_nv_start_
         && _gp_nv_start_ <= _gp_nv_end_
         && _gp_nv_end_ == _child_nv_start_
         && _child_nv_start_ <= _child_nv_end_
-        && _child_nv_end_ == _app_nv_start_
-        && _app_nv_start_ <= _app_nv_end_
-        && _app_nv_end_ == _security_nv_start_
+        && _child_nv_end_ <= _security_nv_start_
         && _security_nv_start_ <= _security_nv_end_
         && _security_nv_end_ <= _stock_protected_start_
         && _stock_protected_start_ <= _stock_protected_end_

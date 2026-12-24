@@ -218,6 +218,7 @@ fn a_lost_newest_record_is_a_fault_and_never_an_older_state() {
 fn opening_finishes_an_interrupted_store() {
     let mut cut = stored(2);
     cut.bytes[20..24].fill(0xFF);
+    cut.programmed[20..24].fill(false);
     let (log, flash) = open(cut);
     assert_eq!(*log.state(), state(2));
     let mut damaged = flash.content();
@@ -240,4 +241,37 @@ fn unknown_values_are_the_safe_ones() {
     assert_eq!(found.relay, StoredRelay::Unsettled);
     assert_eq!(found.fault, Some(Fault::Storage));
     assert_eq!(found.start_up, StartUp::Off);
+}
+
+/// A ring of eight sectors, over several rounds: the newest record wins at every
+/// fill level, each sector takes its share of the erases, and a cut at the
+/// change of sectors leaves the old state or the new one.
+#[test]
+fn a_ring_of_eight_sectors_wears_evenly_and_never_goes_back() {
+    let (mut log, flash) = open(Nor::with_sectors(8));
+    for last in 1..=26 * SLOTS {
+        store(&mut log, state(last)).unwrap();
+        if last % 37 == 0 || last % SLOTS < 2 {
+            assert_eq!(found_in(flash.content()), state(last));
+        }
+    }
+    assert_eq!(flash.content().wear, [4, 4, 3, 3, 3, 3, 3, 3]);
+
+    for full in [1, 7, 8, 9, 16] {
+        let (mut log, flash) = open(Nor::with_sectors(8));
+        for energy in 1..=full * SLOTS {
+            store(&mut log, state(energy)).unwrap();
+        }
+        let start = flash.content();
+        for steps in 0.. {
+            let (mut log, flash) = open(start.clone());
+            flash.cut_after(steps);
+            let done = store(&mut log, state(full * SLOTS + 1)).is_ok();
+            let found = found_in(flash.content());
+            assert!(found == state(full * SLOTS) || found == state(full * SLOTS + 1));
+            if done {
+                break;
+            }
+        }
+    }
 }
