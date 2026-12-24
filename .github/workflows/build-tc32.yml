@@ -25,6 +25,7 @@ on:
       - "rust-toolchain.toml"
       - "apps/**"
       - "firmware/tlsr8258-plug/**"
+      - "firmware/tuya-return/**"
       - "link/**"
       - "scripts/tlsr8258-firmware.sh"
       - "scripts/tlsr8258-stack-gate.args"
@@ -44,6 +45,7 @@ on:
       - "rust-toolchain.toml"
       - "apps/**"
       - "firmware/tlsr8258-plug/**"
+      - "firmware/tuya-return/**"
       - "link/**"
       - "scripts/tlsr8258-firmware.sh"
       - "scripts/tlsr8258-stack-gate.args"
@@ -183,3 +185,35 @@ jobs:
             zigbee-rs-plugs/target/tlsr8258-artifacts/*.size.json
           if-no-files-found: error
           retention-days: 30
+
+  # The first image for a stock Tuya plug: see tools/tuya-ota/README.md. It is
+  # built and checked for foreign code, and not published.
+  tuya-return:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5, recorded 2026-08-25
+        with:
+          persist-credentials: false
+
+      - name: Cache pinned TC32 toolchain archive
+        id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4, recorded 2026-08-25
+        with:
+          path: ${{ runner.temp }}/tc32-archive
+          key: tc32-toolchain-archive-linux-amd64-${{ env.TC32_TOOLCHAIN_SHA256 }}
+
+      - name: Install pinned TC32 toolchain
+        run: |
+          ARCHIVE="$RUNNER_TEMP/tc32-archive/tc32.tar.gz"
+          mkdir -p "$RUNNER_TEMP/tc32-archive" "$TC32_TOOLCHAIN_DIR"
+          if [ ! -f "$ARCHIVE" ]; then
+            curl --proto '=https' --tlsv1.2 -fL --retry 3 "$TC32_TOOLCHAIN_URL" -o "$ARCHIVE"
+          fi
+          echo "$TC32_TOOLCHAIN_SHA256  $ARCHIVE" | sha256sum -c -
+          tar -xzf "$ARCHIVE" --strip-components=1 -C "$TC32_TOOLCHAIN_DIR"
+
+      - name: Build the loader
+        env:
+          TC32_TOOLCHAIN: ${{ env.TC32_TOOLCHAIN_DIR }}
+        run: ./firmware/tuya-return/build.sh

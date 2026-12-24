@@ -1,0 +1,27 @@
+# Outside the workspace like firmware/tlsr8258-plug: tc32 only.
+[package]
+name = "tuya-return"
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/faronov/zigbee-rs-plugs"
+description = "First over-the-air image for one stock Tuya plug: shows that it runs, then puts the stock firmware back"
+publish = false
+
+[dependencies]
+tlsr8258-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "ebafbd9d49efd7787b19ff6676e675f1df325971" }
+tlsr8258-rt = { git = "https://github.com/faronov/zigbee-rs.git", rev = "ebafbd9d49efd7787b19ff6676e675f1df325971" }
+tlsr8258-ts011f-bl0942 = { path = "../../boards/tlsr8258-ts011f-bl0942" }
+
+[lints.rust]
+unsafe_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("tc32"))'] }
+
+[lints.clippy]
+all = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,176 @@
+//! The flash of the plug: 1 MiB.
+
+use std::ops::Range;
+
+pub const SIZE: usize = 0x10_0000;
+pub const SECTOR: usize = 0x1000;
+pub const PAGE: usize = 0x100;
+
+/// What no image of ours may ever change: the Tuya bootloader, and everything
+/// from the stock network records up, except the bootloader's marker.
+pub const PROTECTED: [Range<u32>; 3] = [0..0x8000, 0xD_8000..0xF_7000, 0xF_8000..0x10_0000];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Erase(u32),
+    Program(u32, usize),
+    /// The status register, which holds the write lock.
+    Status(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerCut;
+
+/// How a cut leaves the operation it hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Torn {
+    NotStarted,
+    /// The first half of the bytes are done.
+    Half,
+    /// An erase first writes everything to zero, and got through the first half
+    /// of that. Seen on a real module. For a write the same as `Half`.
+    Zeroed,
+    /// Any of the bits that were to change have changed. The number selects
+    /// which. In an erase, an odd number starts from a sector of zeros.
+    Random(u32),
+}
+
+impl Torn {
+    /// Bits of byte `index`, of `length`, that got as far as changing.
+    fn done(self, index: usize, length: usize) -> u8 {
+        match self {
+            Self::NotStarted => 0,
+            Self::Half | Self::Zeroed if index < length / 2 => 0xFF,
+            Self::Half | Self::Zeroed => 0,
+            Self::Random(seed) => {
+                let mixed = (seed ^ index as u32).wrapping_mul(0x9E37_79B1);
+                ((mixed ^ mixed >> 15).wrapping_mul(0x85EB_CA77) >> 13) as u8
+            }
+        }
+    }
+
+    /// What an interrupted erase makes of byte `index`.
+    fn erased(self, old: u8, index: usize) -> u8 {
+        let done = self.done(index, SECTOR);
+        match self {
+            Self::Zeroed => old & !done,
+            Self::Random(seed) if seed % 2 == 1 => done,
+            _ => old | done,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Flash {
+    pub bytes: Vec<u8>,
+    /// Bits 2 to 4 lock the chip: 7 all of it, 6 everything below `0xC0000`.
+    pub status: u8,
+    pub ops: Vec<Op>,
+    /// Operations left before the power fails.
+    pub cut: Option<(usize, Torn)>,
+    /// What each operation left behind, if asked for: address and bytes of its
+    /// sector or page.
+    pub history: Option<Vec<(usize, Vec<u8>)>>,
+}
+
+impl Flash {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        assert_eq!(bytes.len(), SIZE);
+        Self {
+            bytes,
+            status: 0,
+            ops: Vec::new(),
+            cut: None,
+            history: None,
+        }
+    }
+
+    fn record(&mut self, start: usize, length: usize) {
+        if let Some(history) = &mut self.history {
+            history.push((start, self.bytes[start..start + length].to_vec()));
+        }
+    }
+
+    /// The chip ignores address bits it does not have.
+    pub fn index(&self, address: u32) -> usize {
+        address as usize % self.bytes.len()
+    }
+
+    pub fn jedec_id(&self) -> [u8; 3] {
+        [0xC8, 0x60, self.bytes.len().ilog2() as u8]
+    }
+
+    fn locked(&self, address: usize) -> bool {
+        match self.status >> 2 & 7 {
+            0 => false,
+            6 => address < 0xC_0000,
+            _ => true,
+        }
+    }
+
+    /// How far this operation gets, if the power fails in it.
+    fn step(&mut self, op: Op) -> Result<Option<Torn>, PowerCut> {
+        match &mut self.cut {
+            Some((0, Torn::NotStarted)) => return Err(PowerCut),
+            Some((0, torn)) => {
+                let torn = *torn;
+                self.ops.push(op);
+                return Ok(Some(torn));
+            }
+            Some((left, _)) => *left -= 1,
+            None => {}
+        }
+        self.ops.push(op);
+        Ok(None)
+    }
+
+    fn end(torn: Option<Torn>) -> Result<(), PowerCut> {
+        torn.map_or(Ok(()), |_| Err(PowerCut))
+    }
+
+    /// Erase the sector that holds `address`. A locked chip ignores it.
+    pub fn erase(&mut self, address: u32) -> Result<(), PowerCut> {
+        let start = self.index(address) & !(SECTOR - 1);
+        let torn = self.step(Op::Erase(start as u32))?;
+        if !self.locked(start) {
+            for (index, byte) in self.bytes[start..start + SECTOR].iter_mut().enumerate() {
+                *byte = torn.map_or(0xFF, |torn| torn.erased(*byte, index));
+            }
+        }
+        self.record(start, SECTOR);
+        Self::end(torn)
+    }
+
+    /// Program bytes. The address wraps inside its page, as in the chip.
+    pub fn program(&mut self, address: u32, data: &[u8]) -> Result<(), PowerCut> {
+        let start = self.index(address);
+        let torn = self.step(Op::Program(start as u32, data.len()))?;
+        if !self.locked(start) {
+            for (index, value) in data.iter().enumerate() {
+                let at = (start & !(PAGE - 1)) | ((start + index) % PAGE);
+                let done = torn.map_or(0xFF, |torn| torn.done(index, data.len()));
+                self.bytes[at] &= value | !done;
+            }
+        }
+        self.record(start & !(PAGE - 1), PAGE);
+        Self::end(torn)
+    }
+
+    pub fn write_status(&mut self, value: u8) -> Result<(), PowerCut> {
+        let torn = self.step(Op::Status(value))?;
+        if torn.is_none() {
+            self.status = value;
+        }
+        self.record(0, 0);
+        Self::end(torn)
+    }
+
+    /// Erases and programs in a [`PROTECTED`] range, since `ops` was cleared.
+    pub fn violations(&self) -> usize {
+        let touches = |op: &Op| match *op {
+            Op::Erase(at) | Op::Program(at, _) => PROTECTED.iter().any(|range| range.contains(&at)),
+            Op::Status(_) => false,
+        };
+        self.ops.iter().filter(|op| touches(op)).count()
+    }
+}

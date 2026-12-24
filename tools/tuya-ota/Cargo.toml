@@ -1,0 +1,13 @@
+[package]
+name = "tuya-ota"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Packs an image for the stock Tuya OTA client and simulates the whole update"
+
+[dependencies]
+zigbee-plug-core.workspace = true
+
+[lints]
+workspace = true
