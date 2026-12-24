@@ -12,11 +12,13 @@ use tuya_ota::{APP, MARKER, file, stock};
 const LOCKED: u8 = 0x1C;
 
 const USAGE: &str = "usage:
-  tuya-ota pack <loader.bin> <stock.bin> <version> <running version> <out.ota>
-      An OTA file for the stock client: the loader, and the stock image that
-      the loader brings back. Versions as 0x4F.
+  tuya-ota pack <loader.bin> <stock.bin> <out.ota>
+      The first file for a plug with stock 1.0.14: the loader, and the stock
+      image that it brings back. Takes only the rehearsed loader and 1.0.14.
   tuya-ota check <file.ota>
-      Everything the stock client checks.
+      Whether it is that file, whole.
+  tuya-ota check-loader <loader.bin>
+      Whether it is the rehearsed loader.
   tuya-ota simulate <dump.bin> <file.ota> <staged.bin> <out.bin>
       The flash after stock has staged the file and ordered its installation,
       and the flash after stock is running again.
@@ -26,11 +28,6 @@ const USAGE: &str = "usage:
       Which operation a plug had reached when it lost its power on that way.
       Only the application and the marker count.
 Nothing here sends or flashes anything.";
-
-fn number(text: &str) -> Result<u32, String> {
-    let digits = text.strip_prefix("0x").ok_or("version: write it as 0x4F")?;
-    u32::from_str_radix(digits, 16).map_err(|error| format!("{text}: {error}"))
-}
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| format!("{path}: {error}"))
@@ -48,25 +45,20 @@ fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
 
 fn run(arguments: &[&str]) -> Result<(), String> {
     match arguments {
-        ["pack", loader, stock, version, running, out] => {
-            let file = file::pack(
-                &read(loader)?,
-                &read(stock)?,
-                number(version)?,
-                number(running)?,
-            )?;
-            file::parse(&file)?;
+        ["pack", loader, stock, out] => {
+            let (loader, image) = (read(loader)?, read(stock)?);
+            let file = file::pack(&loader, &image, file::FIRST_VERSION, stock::VERSION)?;
+            file::check_first(&file)?;
             write(out, &file)
         }
         ["check", path] => {
-            let bytes = read(path)?;
-            let parsed = file::parse(&bytes)?;
-            println!(
-                "version {:#x}, payload {} B, first image {} B",
-                parsed.version,
-                parsed.payload.len(),
-                parsed.first_image
-            );
+            file::check_first(&read(path)?)?;
+            println!("{path}: the first file");
+            Ok(())
+        }
+        ["check-loader", path] => {
+            file::check_loader(&read(path)?)?;
+            println!("{path}: the rehearsed loader");
             Ok(())
         }
         ["simulate", dump, path, staged, out] => {

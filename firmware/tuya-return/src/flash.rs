@@ -1,6 +1,6 @@
 //! Flash access, limited to what the way back needs.
 
-use tlsr8258_hal::{flash, mmio};
+use tlsr8258_hal::{flash, mmio, timer};
 
 use crate::known;
 
@@ -13,6 +13,10 @@ const BUSY: u8 = 1 << 4;
 const WRITE_ENABLE: u8 = 0x06;
 const WRITE_STATUS: u8 = 0x01;
 const READ_STATUS: u8 = 0x05;
+const PROGRAM_PAGE: u8 = 0x02;
+const ERASE_SECTOR: u8 = 0x20;
+/// Bit of the status register: still writing.
+const WRITING: u8 = 1;
 /// Write-lock bits of the status register.
 const LOCKED: u8 = 0b0001_1100;
 
@@ -40,28 +44,39 @@ fn holds(at: u32, length: u32, expected: impl Fn(usize) -> u8) -> bool {
     })
 }
 
+/// Erase and program are done here, not by the HAL: that one refuses the chips
+/// of one maker unless it may measure the supply itself.
 pub fn erase_and_check(at: u32) -> bool {
-    // SAFETY: `may_write` limits this to sectors that this image owns. It runs
-    // from RAM.
-    may_write(at) && unsafe { flash::erase_sector(at) }.is_ok() && holds(at, SECTOR, |_| 0xFF)
+    if !may_write(at) {
+        return false;
+    }
+    write(ERASE_SECTOR, at, &[]);
+    holds(at, SECTOR, |_| 0xFF)
 }
 
 /// `data` does not cross a page.
 pub fn program_and_check(at: u32, data: &[u8]) -> bool {
-    // The HAL only takes data at a RAM address. Constants of this image have
-    // others, although they are in the RAM too.
-    let mut page = [0; PAGE as usize];
-    let Some(page) = page.get_mut(..data.len()) else {
+    if !may_write(at) || at % PAGE + data.len() as u32 > PAGE {
         return false;
-    };
-    page.copy_from_slice(data);
-    // SAFETY: as in `erase_and_check`.
-    may_write(at)
-        && unsafe { flash::program(at, page) }.is_ok()
-        && holds(at, page.len() as u32, |index| page[index])
+    }
+    write(PROGRAM_PAGE, at, data);
+    holds(at, data.len() as u32, |index| data[index])
 }
 
-fn transfer(bytes: &[u8]) -> u8 {
+fn write(command: u8, at: u32, data: &[u8]) {
+    let [_, high, middle, low] = at.to_be_bytes();
+    transfer(&[WRITE_ENABLE], &[]);
+    transfer(&[command, high, middle, low], data);
+    wait_until_written();
+}
+
+/// The watchdog ends this if the chip never gets ready.
+fn wait_until_written() {
+    timer::sleep_ticks(timer::us(100));
+    while status() & WRITING != 0 {}
+}
+
+fn transfer(command: &[u8], data: &[u8]) -> u8 {
     let wait = || {
         // SAFETY: the flash controller's registers; interrupts are never on,
         // and no code is fetched from flash.
@@ -70,7 +85,7 @@ fn transfer(bytes: &[u8]) -> u8 {
     // SAFETY: as above.
     unsafe {
         mmio::w8(CONTROL, 0);
-        for byte in bytes {
+        for byte in command.iter().chain(data) {
             mmio::w8(DATA, *byte);
             wait();
         }
@@ -81,26 +96,26 @@ fn transfer(bytes: &[u8]) -> u8 {
 }
 
 fn status() -> u8 {
-    transfer(&[READ_STATUS, 0])
+    transfer(&[READ_STATUS, 0], &[])
 }
 
 fn write_status(value: u8) {
-    transfer(&[WRITE_ENABLE]);
-    transfer(&[WRITE_STATUS, value]);
-    // The watchdog ends this if the chip never gets ready.
-    while status() & 1 != 0 {}
+    transfer(&[WRITE_ENABLE], &[]);
+    transfer(&[WRITE_STATUS, value], &[]);
+    wait_until_written();
 }
 
 /// The stock firmware locks the flash while it runs and unlocks it for the
-/// bootloader. The HAL does not know that lock.
-pub fn unlock() -> bool {
-    if status() & LOCKED != 0 {
-        write_status(0);
+/// bootloader, so normally there is nothing to do.
+pub fn unlock() {
+    let status = status();
+    if status & LOCKED != 0 {
+        write_status(status & !LOCKED);
     }
-    status() & LOCKED == 0
 }
 
-/// Lock all of it again, as the stock firmware does.
+/// Lock all of it again, as the stock firmware does. If that fails, the stock
+/// firmware does it itself after its next write.
 pub fn lock() {
     write_status(status() | LOCKED);
 }

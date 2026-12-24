@@ -4,13 +4,15 @@
 //! bootloader, and does the stock firmware come back without opening the plug?
 //! It has no radio, relay or meter code. It
 //!
-//! 1. checks, without writing anything or touching a pin, that this is the one
-//!    known plug and that the stock image it brought along is intact;
-//! 2. blinks the LED for [`BLINKS`] seconds;
+//! 1. checks that the stock image it brought along is intact;
+//! 2. blinks the LED for [`BLINKS`] seconds, if the board is the known one;
 //! 3. copies the stock image back, verifies it, and restarts.
 //!
-//! Whatever fails ends in a restart by the watchdog and another attempt. The
-//! power may fail at any moment: see [`Return`].
+//! When this runs, the stock firmware is already gone. Not writing means a dead
+//! plug, so a damaged stock image is the only reason not to try. What cannot be
+//! confirmed (the supply, the maker of the flash) must not stop it either: every
+//! write is compared, and whatever fails ends in a restart by the watchdog and
+//! another attempt. The power may fail at any moment: see [`Return`].
 
 #![no_std]
 #![no_main]
@@ -19,6 +21,7 @@ mod flash;
 mod known;
 
 use tlsr8258_hal::adc::Adc;
+use tlsr8258_hal::flash::FlashGeometry;
 use tlsr8258_hal::gpio::Pin;
 use tlsr8258_hal::{clocks, gpio, mmio, timer, watchdog};
 use tlsr8258_rt as _;
@@ -30,6 +33,12 @@ const WATCHDOG_MS: u32 = 4_000;
 const CLOCK_MHZ: u32 = timer::TICKS_PER_MS / 1_000;
 /// The stock firmware waits for this supply before every write.
 const SAFE_SUPPLY_MV: u16 = 2_800;
+/// The limit of the chip maker's SDK for flash that needs a steady supply.
+const STEADY_SUPPLY_MV: u16 = 500;
+/// How long this image waits for it, over its whole life. After that a wrong
+/// reading is more likely than a supply that stays low.
+const PATIENCE_MS: u32 = 30_000;
+const ATTEMPTS: u32 = 5;
 const RESET_CONTROL: u32 = mmio::REG_BASE + 0x6F;
 
 /// Let the watchdog restart the chip.
@@ -48,35 +57,41 @@ fn restart() -> ! {
 /// Flash writes, each after a look at the supply, as the stock firmware does
 /// it: on PC5, with the pin driven high.
 struct Writer {
-    adc: Adc,
+    adc: Option<Adc>,
     supply: Pin,
+    /// Milliseconds left to wait for the supply.
+    patience: u32,
 }
 
 impl Writer {
+    fn is_supplied(&mut self) -> bool {
+        self.adc.as_mut().is_some_and(|adc| {
+            let sample = adc.sample_pin_with_fluctuation_mv(&self.supply, true);
+            sample.is_ok_and(|(supply_mv, fluctuation_mv)| {
+                supply_mv >= SAFE_SUPPLY_MV && fluctuation_mv < STEADY_SUPPLY_MV
+            })
+        })
+    }
+
     fn ready(&mut self) {
         watchdog::feed();
-        loop {
-            match self.adc.sample_pin_with_fluctuation_mv(&self.supply, true) {
-                Ok((supply_mv, _)) if supply_mv >= SAFE_SUPPLY_MV => return,
-                // Low: wait for it, or for the watchdog.
-                Ok(_) => {}
-                Err(_) => give_up(),
-            }
+        while self.patience > 0 && !self.is_supplied() {
+            timer::sleep_ticks(timer::ms(1));
+            self.patience -= 1;
+            watchdog::feed();
         }
     }
 
-    fn erase(&mut self, at: u32) {
+    #[must_use]
+    fn erase(&mut self, at: u32) -> bool {
         self.ready();
-        if !flash::erase_and_check(at) {
-            give_up()
-        }
+        flash::erase_and_check(at)
     }
 
-    fn program(&mut self, at: u32, data: &[u8]) {
+    #[must_use]
+    fn program(&mut self, at: u32, data: &[u8]) -> bool {
         self.ready();
-        if !flash::program_and_check(at, data) {
-            give_up()
-        }
+        flash::program_and_check(at, data)
     }
 }
 
@@ -96,45 +111,58 @@ struct Return {
 }
 
 impl Return {
-    fn void_marker(&mut self) {
-        self.writer.program(known::MARKER, &[0; 4]);
+    #[must_use]
+    fn void_marker(&mut self) -> bool {
+        self.writer.program(known::MARKER, &[0; 4])
     }
 
-    /// The word that makes it valid comes last, on its own.
-    fn set_marker(&mut self) {
-        let mut order = [0; 8];
-        order[..4].copy_from_slice(&known::STOCK_COPY.to_le_bytes());
-        order[4] = 1;
-        self.void_marker();
-        self.writer.erase(known::MARKER);
-        self.writer.program(known::MARKER + 4, &order);
-        let valid = (known::STOCK_COPY + 1).to_le_bytes();
-        self.writer.program(known::MARKER, &valid);
+    /// The marker is valid when its first word is the sum of the other two. An
+    /// interrupted write can leave any mix of old and new bits, so each word is
+    /// written and compared on its own, and the sum comes last. Then no such
+    /// mix is valid with a state that the bootloader acts on.
+    #[must_use]
+    fn set_marker(&mut self) -> bool {
+        self.void_marker()
+            && self.writer.erase(known::MARKER)
+            && self
+                .writer
+                .program(known::MARKER + 4, &known::STOCK_COPY.to_le_bytes())
+            && self.writer.program(known::MARKER + 8, &1u32.to_le_bytes())
+            && self
+                .writer
+                .program(known::MARKER, &(known::STOCK_COPY + 1).to_le_bytes())
     }
 
-    fn copy(&mut self) {
+    #[must_use]
+    fn copy(&mut self) -> bool {
         let end = known::STOCK_LENGTH.next_multiple_of(flash::SECTOR);
         for offset in (0..end).step_by(flash::SECTOR as usize) {
-            self.writer.erase(known::APP + offset);
+            if !self.writer.erase(known::APP + offset) {
+                return false;
+            }
         }
         let mut page = [0; flash::PAGE as usize];
         for offset in (0..known::STOCK_LENGTH).step_by(flash::PAGE as usize) {
             let length = (known::STOCK_LENGTH - offset).min(flash::PAGE) as usize;
-            if !flash::read(known::STOCK_COPY + offset, &mut page[..length]) {
-                give_up()
+            if !flash::read(known::STOCK_COPY + offset, &mut page[..length])
+                || !self.writer.program(known::APP + offset, &page[..length])
+            {
+                return false;
             }
-            self.writer.program(known::APP + offset, &page[..length]);
         }
+        known::is_stock(known::APP)
     }
 
     fn run(mut self) -> ! {
-        self.set_marker();
-        self.copy();
-        if !known::is_stock(known::APP) {
+        // The loader is still in the flash and starts again.
+        if !self.set_marker() {
             give_up()
         }
-        self.void_marker();
-        self.writer.ready();
+        // From here on a restart leaves the copying to the bootloader, which
+        // does not compare. So try it here more than once.
+        if !(0..ATTEMPTS).any(|_| self.copy()) || !self.void_marker() {
+            give_up()
+        }
         flash::lock();
         restart()
     }
@@ -165,8 +193,7 @@ pub unsafe extern "C" fn _rust_entry() -> ! {
     watchdog::feed();
     watchdog::start();
 
-    // Read-only from here to the first comment that says otherwise.
-    if !known::is_expected_flash() || !known::is_stock(known::STOCK_COPY) {
+    if !known::is_stock(known::STOCK_COPY) {
         give_up()
     }
     let Some(BoardResources {
@@ -178,22 +205,16 @@ pub unsafe extern "C" fn _rust_entry() -> ! {
     else {
         give_up()
     };
-    let Ok(adc) = Adc::new(adc, known::GEOMETRY) else {
-        give_up()
-    };
-
-    // Pins, and later the flash.
-    if known::is_expected_plug() {
+    if known::is_expected_board() {
         blink(&led);
     }
     let mut writer = Writer {
-        adc,
+        adc: Adc::new(adc, FlashGeometry::MiB1).ok(),
         supply: flash_voltage_pin,
+        patience: PATIENCE_MS,
     };
     writer.ready();
-    if !flash::unlock() {
-        give_up()
-    }
+    flash::unlock();
     Return { writer }.run()
 }
 

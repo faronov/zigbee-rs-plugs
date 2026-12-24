@@ -3,7 +3,8 @@
 
 use tuya_ota::bootloader::{self, Outcome};
 use tuya_ota::file::{
-    MAX_FILE, OVERHEAD, RETURN_OFFSET, dummy_image, dummy_stock_image, pack, parse, tuya_crc,
+    MAX_FILE, OVERHEAD, RETURN_OFFSET, check_first, check_loader, dummy_image, dummy_stock_image,
+    pack, parse, tuya_crc,
 };
 use tuya_ota::flash::{Flash, Op, PAGE, PowerCut, SECTOR, SIZE, Torn};
 use tuya_ota::place::{Place, locate};
@@ -68,6 +69,15 @@ fn a_file_the_plug_would_refuse_is_not_made() {
     assert!(refused(&loader, &damaged, 0x4F));
     let too_long = MAX_FILE - OVERHEAD - RETURN_OFFSET;
     assert!(refused(&loader, &dummy_stock_image(too_long, 2), 0x4F));
+}
+
+/// A file that the stock client would take, but with other images in it.
+#[test]
+fn only_the_rehearsed_images_make_a_first_file() {
+    parse(&file()).unwrap();
+    assert!(check_first(&file()).is_err());
+    assert!(check_loader(&dummy_image(LOADER, 1)).is_err());
+    assert!(check_loader(&[]).is_err());
 }
 
 #[test]

@@ -1,9 +1,6 @@
-//! What this image expects to find, and where.
-//!
-//! The one plug it is for: `_TZ3000_w0qqde0g` with 1 MiB of flash and stock
-//! firmware 1.0.14.
+//! Where things are in the one plug this image is for: `_TZ3000_w0qqde0g` with
+//! 1 MiB of flash and stock firmware 1.0.14.
 
-use tlsr8258_hal::flash::{FlashGeometry, detect_geometry};
 use tlsr8258_hal::watchdog;
 
 use crate::flash::read;
@@ -11,7 +8,6 @@ use crate::flash::read;
 pub const APP: u32 = 0x8000;
 pub const MARKER: u32 = 0xF_7000;
 
-pub const GEOMETRY: FlashGeometry = FlashGeometry::MiB1;
 /// Where the stock client staged the stock image that came along.
 pub const STOCK_COPY: u32 = 0x7_0000 + 0x1_C000;
 /// Stock 1.0.14.
@@ -26,16 +22,13 @@ const CONFIG_CRC: u32 = 0x1C1D_49A3;
 const FACTORY_ADDRESS: u32 = 0xF_F000;
 
 /// The board is wired as expected, so its LED may be driven.
-pub fn is_expected_plug() -> bool {
+pub fn is_expected_board() -> bool {
     let mut address = [0; 8];
     crc(CONFIG, CONFIG_LENGTH) == Some(CONFIG_CRC)
         && read(FACTORY_ADDRESS, &mut address)
         && address != [0xFF; 8]
         && address != [0; 8]
 }
-
-const BOOTLOADER_LENGTH: u32 = 0x6A0C;
-const BOOTLOADER_CRC: u32 = 0x846C_F9EC;
 
 /// CRC-32 of a stretch of flash, `None` if it cannot be read.
 fn crc(at: u32, length: u32) -> Option<u32> {
@@ -55,10 +48,6 @@ fn crc(at: u32, length: u32) -> Option<u32> {
         }
     }
     Some(!crc)
-}
-
-pub fn is_expected_flash() -> bool {
-    detect_geometry() == Ok(GEOMETRY) && crc(0, BOOTLOADER_LENGTH) == Some(BOOTLOADER_CRC)
 }
 
 /// The stock image is at `at`, whole.

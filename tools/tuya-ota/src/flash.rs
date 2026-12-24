@@ -6,6 +6,11 @@ pub const SIZE: usize = 0x10_0000;
 pub const SECTOR: usize = 0x1000;
 pub const PAGE: usize = 0x100;
 
+pub const GIGADEVICE: [u8; 2] = [0xC8, 0x60];
+/// The HAL treats this one differently: no write without a supply guard.
+pub const ZBIT: [u8; 2] = [0x5E, 0x32];
+pub const PUYA: [u8; 2] = [0x85, 0x60];
+
 /// What no image of ours may ever change: the Tuya bootloader, and everything
 /// from the stock network records up, except the bootloader's marker.
 pub const PROTECTED: [Range<u32>; 3] = [0..0x8000, 0xD_8000..0xF_7000, 0xF_8000..0x10_0000];
@@ -33,13 +38,15 @@ pub enum Torn {
     /// Any of the bits that were to change have changed. The number selects
     /// which. In an erase, an odd number starts from a sector of zeros.
     Random(u32),
+    /// For a write of at most 12 bytes: exactly this is there afterwards.
+    Reads([u8; 12]),
 }
 
 impl Torn {
     /// Bits of byte `index`, of `length`, that got as far as changing.
     fn done(self, index: usize, length: usize) -> u8 {
         match self {
-            Self::NotStarted => 0,
+            Self::NotStarted | Self::Reads(_) => 0,
             Self::Half | Self::Zeroed if index < length / 2 => 0xFF,
             Self::Half | Self::Zeroed => 0,
             Self::Random(seed) => {
@@ -71,6 +78,11 @@ pub struct Flash {
     /// What each operation left behind, if asked for: address and bytes of its
     /// sector or page.
     pub history: Option<Vec<(usize, Vec<u8>)>>,
+    /// First two bytes of the JEDEC ID: the maker, which differs from plug to
+    /// plug.
+    pub maker: [u8; 2],
+    /// A page that ignores this many writes.
+    pub failing: Option<(usize, usize)>,
 }
 
 impl Flash {
@@ -82,6 +94,8 @@ impl Flash {
             ops: Vec::new(),
             cut: None,
             history: None,
+            maker: GIGADEVICE,
+            failing: None,
         }
     }
 
@@ -97,7 +111,7 @@ impl Flash {
     }
 
     pub fn jedec_id(&self) -> [u8; 3] {
-        [0xC8, 0x60, self.bytes.len().ilog2() as u8]
+        [self.maker[0], self.maker[1], self.bytes.len().ilog2() as u8]
     }
 
     fn locked(&self, address: usize) -> bool {
@@ -145,11 +159,21 @@ impl Flash {
     pub fn program(&mut self, address: u32, data: &[u8]) -> Result<(), PowerCut> {
         let start = self.index(address);
         let torn = self.step(Op::Program(start as u32, data.len()))?;
-        if !self.locked(start) {
+        let fails = match &mut self.failing {
+            Some((page, times)) if *page == start & !(PAGE - 1) && *times > 0 => {
+                *times -= 1;
+                true
+            }
+            _ => false,
+        };
+        if !self.locked(start) && !fails {
             for (index, value) in data.iter().enumerate() {
                 let at = (start & !(PAGE - 1)) | ((start + index) % PAGE);
                 let done = torn.map_or(0xFF, |torn| torn.done(index, data.len()));
-                self.bytes[at] &= value | !done;
+                self.bytes[at] &= match torn {
+                    Some(Torn::Reads(bytes)) => bytes[index],
+                    _ => value | !done,
+                };
             }
         }
         self.record(start & !(PAGE - 1), PAGE);
@@ -158,7 +182,7 @@ impl Flash {
 
     pub fn write_status(&mut self, value: u8) -> Result<(), PowerCut> {
         let torn = self.step(Op::Status(value))?;
-        if torn.is_none() {
+        if torn != Some(Torn::NotStarted) {
             self.status = value;
         }
         self.record(0, 0);

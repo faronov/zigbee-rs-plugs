@@ -26,6 +26,7 @@ on:
       - "apps/**"
       - "firmware/tlsr8258-plug/**"
       - "firmware/tuya-return/**"
+      - "tools/tuya-ota/**"
       - "link/**"
       - "scripts/tlsr8258-firmware.sh"
       - "scripts/tlsr8258-stack-gate.args"
@@ -46,6 +47,7 @@ on:
       - "apps/**"
       - "firmware/tlsr8258-plug/**"
       - "firmware/tuya-return/**"
+      - "tools/tuya-ota/**"
       - "link/**"
       - "scripts/tlsr8258-firmware.sh"
       - "scripts/tlsr8258-stack-gate.args"
@@ -217,3 +219,8 @@ jobs:
         env:
           TC32_TOOLCHAIN: ${{ env.TC32_TOOLCHAIN_DIR }}
         run: ./firmware/tuya-return/build.sh
+
+      # The packer accepts exactly one loader. Whoever changes it has to
+      # rehearse it again.
+      - name: It is the rehearsed loader
+        run: cargo run -q -p tuya-ota --locked -- check-loader firmware/tuya-return/target/tuya-return.bin

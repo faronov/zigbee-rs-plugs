@@ -43,6 +43,79 @@ pub fn tuya_crc(bytes: &[u8]) -> u32 {
     !crc32(bytes)
 }
 
+/// What the first file for a real plug consists of. Anything else is a mistake:
+/// another loader is untested, and another stock image is not what the loader
+/// compares its copy with.
+pub const FIRST_VERSION: u32 = 0x4F;
+const LOADER: Known = Known {
+    length: LOADER_LENGTH,
+    crc: LOADER_CRC,
+};
+/// Stock 1.0.14, without its CRC at the end.
+const STOCK: Known = Known {
+    length: 309_892 - CRC,
+    crc: 0x1F9B_AD74,
+};
+/// `firmware/tuya-return`, as rehearsed on a module, with the CRC mark.
+const LOADER_LENGTH: usize = 5_700;
+const LOADER_CRC: u32 = 0x3640_7048;
+
+struct Known {
+    length: usize,
+    crc: u32,
+}
+
+impl Known {
+    fn is(&self, bytes: &[u8]) -> bool {
+        bytes.len() == self.length && crc32(bytes) == self.crc
+    }
+}
+
+/// The loader is the one that was rehearsed.
+pub fn check_loader(loader: &[u8]) -> Result<()> {
+    let mut marked = loader.to_vec();
+    if let Some(mark) = marked.get_mut(6..8) {
+        mark.copy_from_slice(&CRC_MARK);
+    }
+    if LOADER.is(&marked) {
+        Ok(())
+    } else {
+        Err(format!(
+            "not the rehearsed loader: {} B, CRC {:#010x}",
+            marked.len(),
+            crc32(&marked)
+        ))
+    }
+}
+
+/// Everything about the first file, on top of [`parse`].
+pub fn check_first(file: &[u8]) -> Result<()> {
+    let parsed = parse(file)?;
+    let payload = parsed.payload;
+    if parsed.version != FIRST_VERSION {
+        return Err(format!(
+            "version {:#x}, not {FIRST_VERSION:#x}",
+            parsed.version
+        ));
+    }
+    if payload.len() != RETURN_OFFSET + STOCK.length + 2 * CRC {
+        return Err("not the length of the first file".into());
+    }
+    check_loader(&payload[..parsed.first_image])?;
+    if payload[parsed.first_image..RETURN_OFFSET]
+        .iter()
+        .any(|byte| *byte != 0xFF)
+    {
+        return Err("something between the loader and the stock image".into());
+    }
+    let stock = &payload[RETURN_OFFSET..][..STOCK.length + CRC];
+    check_stock_image(stock)?;
+    if !STOCK.is(&stock[..STOCK.length]) {
+        return Err("the stock image is not 1.0.14".into());
+    }
+    Ok(())
+}
+
 /// The length a TLSR8258 image states about itself, if it is one.
 pub fn image_length(image: &[u8]) -> Result<usize> {
     if image.len() < 0x20 || &image[8..12] != START_MARK {

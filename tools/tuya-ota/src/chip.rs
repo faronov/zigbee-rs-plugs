@@ -506,6 +506,13 @@ impl<'a> Chip<'a> {
                     0x4 => self.shift(2, a, b & 0xFF),
                     0x5 => self.add(a, b, self.carry),
                     0x6 => self.add(a, !b, self.carry),
+                    0x7 => {
+                        let turned = a.rotate_right(b & 31);
+                        if b & 0xFF != 0 {
+                            self.carry = turned >> 31 != 0;
+                        }
+                        self.flags(turned)
+                    }
                     0x8 => {
                         self.flags(a & b);
                         a
