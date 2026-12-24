@@ -21,8 +21,8 @@ use plug_router_app::LocalControl;
 use tlsr8258_hal::gpio::Pin;
 use tlsr8258_hal::uart::Uart;
 use tlsr8258_hal::{mmio, pm, timer, watchdog};
-use zigbee_plug_controller::{ControlService, Outputs};
-use zigbee_plug_core::{Fault, Reading, RetainedMark, StartupCause, TickMillis};
+use zigbee_plug_controller::{ControlClock, ControlService, ControlTimers, Outputs};
+use zigbee_plug_core::{Fault, Reading, RetainedMark, StartupCause};
 use zigbee_plug_storage::flash::PlugStateFlash;
 
 use crate::product::{self, board};
@@ -87,12 +87,39 @@ impl Port for MeterPort {
     }
 }
 
+/// Timer0 is the clock, Timer1 makes the period.
+struct Timers;
+
+impl ControlTimers for Timers {
+    const TICKS_PER_MS: u32 = timer::TICKS_PER_MS;
+
+    fn clock_ticks(&self) -> u32 {
+        timer::now_ticks()
+    }
+
+    fn start_period_timer(&mut self) {
+        timer::start_timer1();
+    }
+
+    fn set_period_capture(&mut self, ticks: u32) {
+        timer::set_timer1_capture_ticks(ticks);
+    }
+
+    fn take_period(&mut self) -> bool {
+        let reached = timer::timer1_irq_pending();
+        if reached {
+            timer::clear_timer1_irq_pending();
+        }
+        reached
+    }
+}
+
 struct Control {
     relay: Pin,
     led: Pin,
     button: Pin,
     service: ControlService<PlugStateFlash>,
-    clock: TickMillis,
+    clock: ControlClock<Timers>,
     link: Link,
     port: MeterPort,
     /// Newest plausible frame the main loop has not taken yet.
@@ -213,7 +240,7 @@ pub fn init(
     flash: PlugStateFlash,
     cause: StartupCause,
 ) {
-    let Some(clock) = TickMillis::new(timer::TICKS_PER_MS, timer::now_ticks()) else {
+    let Some(mut clock) = ControlClock::new(Timers) else {
         enter_fault()
     };
     let Ok(link) = Link::new(METER_ADDRESS, CALIBRATION, 0) else {
@@ -224,6 +251,7 @@ pub fn init(
     };
     board::set_relay(&relay, false);
     board::set_led(&led, false);
+    clock.start(TIMER_PERIOD_MS);
     let control = Control {
         relay,
         led,
@@ -241,11 +269,6 @@ pub fn init(
     // `INITIALIZED` is published.
     unsafe { core::ptr::addr_of_mut!(CONTROL).write(MaybeUninit::new(control)) };
 
-    // Timer1 starts over at zero whenever it reaches its capture value, so it
-    // makes the period and tells no time: that is Timer0. The two calls stay
-    // together. A timer that has passed its capture value runs for 179 s first.
-    timer::start_timer1();
-    timer::set_timer1_capture_ticks(timer::ms(TIMER_PERIOD_MS));
     INITIALIZED.store(true, Ordering::Release);
     timer::set_timer1_irq_enable(true);
     // The radio driver enables interrupts only once the node is a running
@@ -268,16 +291,15 @@ pub fn init(
 /// execution in place is always safe.
 #[inline(never)]
 pub fn handle_timer_irq() {
-    if !timer::timer1_irq_pending() {
+    if !Timers.take_period() {
         return;
     }
-    timer::clear_timer1_irq_pending();
     if !INITIALIZED.load(Ordering::Acquire) {
         return;
     }
     // SAFETY: the main loop only uses the state with interrupts masked.
     let control = unsafe { &mut *core::ptr::addr_of_mut!(CONTROL).cast::<Control>() };
-    let now_ms = control.clock.update(timer::now_ticks());
+    let now_ms = control.clock.now_ms();
     control.interrupt(now_ms);
 }
 
@@ -288,7 +310,7 @@ fn with_state<R>(f: impl FnOnce(&mut Control, u32) -> R) -> R {
     mmio::with_irqs_disabled(|| {
         // SAFETY: the interrupt is the only other user, and it is masked.
         let control = unsafe { &mut *core::ptr::addr_of_mut!(CONTROL).cast::<Control>() };
-        let now_ms = control.clock.update(timer::now_ticks());
+        let now_ms = control.clock.now_ms();
         f(control, now_ms)
     })
 }
