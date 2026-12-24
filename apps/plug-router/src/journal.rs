@@ -6,6 +6,10 @@ use zigbee_plug_controller::{FlashWork, Moments, Search, Sectors};
 use zigbee_runtime::child_store::{
     ChildStoreError, ChildTableJournal, ChildTableStore, PersistentChildTable, RamChildTableStore,
 };
+#[cfg(feature = "green-power")]
+use zigbee_runtime::gp_store::{
+    GpProxyJournal, GpProxyStore, GpStoreError, PersistentGpProxyTable,
+};
 use zigbee_runtime::security_journal::SecurityStateJournal;
 use zigbee_runtime::security_store::{
     PersistentReplayCounter, PersistentSecurityState, RamSecurityStateStore,
@@ -180,6 +184,52 @@ impl<F: NorFlash, M: Moments, const SECTOR_SIZE: usize> ChildTableStore
     }
 
     fn store(&mut self, table: &PersistentChildTable) -> Result<(), ChildStoreError> {
+        self.write(|journal| journal.store(table))
+    }
+}
+
+/// On borrowed sectors: the router takes the store as `dyn GpProxyStore`, so the
+/// main loop calls [`Sectors::prepare`] itself.
+#[cfg(feature = "green-power")]
+impl<F: NorFlash, M: Moments, const SECTOR_SIZE: usize> Journal
+    for GpProxyJournal<&Sectors<F, M>, SECTOR_SIZE>
+{
+    type Flash = F;
+    type Moments = M;
+
+    fn sectors(&self) -> &Sectors<F, M> {
+        self.storage()
+    }
+}
+
+#[cfg(feature = "green-power")]
+impl<F: NorFlash, M: Moments, const SECTOR_SIZE: usize>
+    Prepared<GpProxyJournal<&Sectors<F, M>, SECTOR_SIZE>>
+{
+    /// As for the security journal, but this one writes nothing for a table that
+    /// is stored already. It says where it is instead.
+    #[inline(never)]
+    pub fn locate(&mut self) {
+        let mut table = PersistentGpProxyTable::default();
+        match (self.load_into(&mut table), self.0.newest_sector()) {
+            (Ok(true), Some(start)) => self.0.sectors().note_newest(start),
+            (Ok(false), _) => self.0.sectors().note_empty(),
+            _ => {}
+        }
+        self.prepare();
+    }
+}
+
+#[cfg(feature = "green-power")]
+impl<F: NorFlash, M: Moments, const SECTOR_SIZE: usize> GpProxyStore
+    for Prepared<GpProxyJournal<&Sectors<F, M>, SECTOR_SIZE>>
+{
+    /// May write: a table that older firmware could not read is repaired.
+    fn load_into(&mut self, table: &mut PersistentGpProxyTable) -> Result<bool, GpStoreError> {
+        self.write(|journal| journal.load_into(table))
+    }
+
+    fn store(&mut self, table: &PersistentGpProxyTable) -> Result<(), GpStoreError> {
         self.write(|journal| journal.store(table))
     }
 }

@@ -79,9 +79,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 fn profile() -> TestProfile {
-    ZigbeePlug::new(SmartPlugReporting::default())
-        .unwrap()
-        .into_device_profile(1)
+    ZigbeePlug::new(SmartPlugReporting::default()).into_device_profile(1)
 }
 
 fn device(profile: &mut TestProfile) -> ZigbeeDevice<MockMac, Router> {
@@ -903,7 +901,6 @@ fn on_with_timed_off_ends_in_the_relay() {
         .node_mut()
         .profile_mut()
         .component_mut()
-        .inner_mut()
         .on_off_mut()
         .handle_command(CMD_ON_WITH_TIMED_OFF, &[0x00, 0x03, 0x00, 0x05, 0x00])
         .unwrap();
@@ -935,7 +932,7 @@ fn samples_reach_the_clusters() {
     app.meter_mut().samples.push_back(sample);
     assert_eq!(block_on(app.step()).unwrap().sample, Some(sample));
     let plug = app.router().node().profile().component();
-    assert_eq!(plug.inner().total_energy_delivered_wh(), Some(5));
+    assert_eq!(plug.total_energy_delivered_wh(), 5);
     assert_eq!(block_on(app.step()).unwrap().sample, None);
 }
 
@@ -1129,7 +1126,7 @@ fn both_resets_return_the_setting_to_previous() {
             assert!(block_on(app.step()).unwrap().factory_reset);
         } else {
             let plug = app.router_mut().node_mut().profile_mut().component_mut();
-            plug.inner_mut().on_off_mut().reset_to_factory_defaults();
+            plug.on_off_mut().reset_to_factory_defaults();
             settle(&mut app, &world);
         }
         assert_eq!(world.stored().start_up, StartUp::Previous);

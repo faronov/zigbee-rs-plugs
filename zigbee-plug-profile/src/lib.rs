@@ -2,42 +2,52 @@
 
 #![no_std]
 
+mod electrical;
+
+pub use electrical::PlugElectrical;
+
 use zigbee_mac::MacDriver;
 use zigbee_plug_core::ElectricalSample;
-use zigbee_runtime::ZigbeeDevice;
 use zigbee_runtime::builder::EndpointBuilder;
 use zigbee_runtime::profile::{
     ApplicationClusters, DeviceProfile, ExpectedReportClusters, ProfileComponent, ProfileError,
-    SmartPlug, SmartPlugReporting,
+    SmartPlugReporting,
 };
 use zigbee_runtime::role::DeviceRole;
+use zigbee_runtime::{ClusterRef, ZigbeeDevice};
 use zigbee_zcl::clusters::Cluster;
-use zigbee_zcl::clusters::electrical::AcScaling;
-use zigbee_zcl::clusters::metering::UNIT_KWH;
-use zigbee_zcl::clusters::on_off::{
-    ATTR_ON_TIME, ATTR_START_UP_ON_OFF, CMD_OFF, CMD_ON, CMD_TOGGLE,
+use zigbee_zcl::clusters::electrical::{ATTR_ACTIVE_POWER, ATTR_RMS_CURRENT, ATTR_RMS_VOLTAGE};
+use zigbee_zcl::clusters::metering::{
+    ATTR_CURRENT_SUMMATION_DELIVERED, ATTR_INSTANTANEOUS_DEMAND, MeteringCluster, UNIT_KWH,
 };
-use zigbee_zcl::data_types::ZclValue;
-use zigbee_zcl::{AttributeId, DeviceId, ZclStatus};
+use zigbee_zcl::clusters::on_off::{
+    ATTR_ON_OFF, ATTR_ON_TIME, ATTR_START_UP_ON_OFF, CMD_OFF, CMD_ON, CMD_TOGGLE, OnOffCluster,
+};
+use zigbee_zcl::data_types::{ZclDataType, ZclValue};
+use zigbee_zcl::foundation::reporting::{ReportDirection, ReportingConfig};
+use zigbee_zcl::{AttributeId, ClusterId, DeviceId};
 
 pub const HOME_AUTOMATION_PROFILE_ID: u16 = 0x0104;
 
+/// On/Off, Electrical Measurement and Metering of one plug.
+///
+/// The core's `SmartPlug` archetype with [`PlugElectrical`] in place of the
+/// core's Electrical Measurement cluster. Reporting is configured the same way.
 pub struct ZigbeePlug {
-    inner: SmartPlug,
+    on_off: OnOffCluster,
+    electrical: PlugElectrical,
+    metering: MeteringCluster,
+    reporting: SmartPlugReporting,
 }
 
 impl ZigbeePlug {
-    pub fn new(reporting: SmartPlugReporting) -> Result<Self, ZclStatus> {
-        let mut inner = SmartPlug::new(reporting).with_metering(UNIT_KWH, 1, 1_000);
-        inner.set_electrical_scaling(AcScaling {
-            voltage_multiplier: 1,
-            voltage_divisor: 10,
-            current_multiplier: 1,
-            current_divisor: 1_000,
-            power_multiplier: 1,
-            power_divisor: 1,
-        })?;
-        Ok(Self { inner })
+    pub fn new(reporting: SmartPlugReporting) -> Self {
+        Self {
+            on_off: OnOffCluster::new(),
+            electrical: PlugElectrical::new(),
+            metering: MeteringCluster::new(UNIT_KWH, 1, 1_000),
+            reporting,
+        }
     }
 
     pub fn into_device_profile(self, endpoint: u8) -> DeviceProfile<Self> {
@@ -55,20 +65,15 @@ impl ZigbeePlug {
         let current_milliamps = sample.current_ma.min(u32::from(u16::MAX)) as u16;
         let power_watts = milliwatts_to_watts(sample.active_power_mw);
 
-        self.inner
-            .update_electrical(zigbee_runtime::profile::ElectricalReading {
-                rms_voltage: voltage_decivolts,
-                rms_current: current_milliamps,
-                active_power_watts: power_watts,
-            });
-        self.inner
-            .set_instantaneous_demand_watts(i32::from(power_watts));
-        self.inner
-            .restore_energy_delivered_wh(sample.total_energy_wh());
+        self.electrical
+            .set_measurements(voltage_decivolts, current_milliamps, power_watts);
+        self.metering
+            .set_instantaneous_demand(i32::from(power_watts));
+        self.metering.set_total_delivered(sample.total_energy_wh());
     }
 
     pub fn is_on(&self) -> bool {
-        self.inner.is_on()
+        self.on_off.is_on()
     }
 
     /// Invoke the On/Off cluster's own Toggle command locally, exactly as a
@@ -77,7 +82,7 @@ impl ZigbeePlug {
     /// button press so the physical control and a remote ZHA client always
     /// observe the same command semantics.
     pub fn local_toggle(&mut self) {
-        let _ = self.inner.on_off_mut().handle_command(CMD_TOGGLE, &[]);
+        let _ = self.on_off.handle_command(CMD_TOGGLE, &[]);
     }
 
     /// Force the On/Off attribute directly, as the cluster's own On/Off
@@ -87,15 +92,15 @@ impl ZigbeePlug {
     /// a button press, and when the safety guard refuses or ends an On.
     pub fn local_set_on(&mut self, on: bool) {
         let command = if on { CMD_ON } else { CMD_OFF };
-        let _ = self.inner.on_off_mut().handle_command(command, &[]);
+        let _ = self.on_off.handle_command(command, &[]);
     }
 
     pub fn tick_on_off(&mut self) {
-        self.inner.tick_on_off();
+        self.on_off.tick();
     }
 
     pub fn tick_on_off_by(&mut self, elapsed_deciseconds: u32) {
-        self.inner.tick_on_off_by(elapsed_deciseconds);
+        self.on_off.tick_by(elapsed_deciseconds);
     }
 
     /// `StartUpOnOff` as a client reads and writes it.
@@ -109,8 +114,7 @@ impl ZigbeePlug {
 
     pub fn set_start_up(&mut self, value: u8) {
         let _ = self
-            .inner
-            .on_off_mut()
+            .on_off
             .attributes_mut()
             .set_raw(ATTR_START_UP_ON_OFF, ZclValue::Enum8(value));
     }
@@ -126,21 +130,93 @@ impl ZigbeePlug {
     }
 
     fn on_off_attribute(&self, id: AttributeId) -> Option<&ZclValue> {
-        self.inner.on_off().attributes().get(id)
+        self.on_off.attributes().get(id)
     }
 
-    pub const fn inner(&self) -> &SmartPlug {
-        &self.inner
+    pub fn on_off_mut(&mut self) -> &mut OnOffCluster {
+        &mut self.on_off
     }
 
-    pub fn inner_mut(&mut self) -> &mut SmartPlug {
-        &mut self.inner
+    pub const fn electrical(&self) -> &PlugElectrical {
+        &self.electrical
+    }
+
+    pub fn total_energy_delivered_wh(&self) -> u64 {
+        self.metering.get_total_delivered()
+    }
+
+    /// The default reports, equal to those of the core's `SmartPlug`.
+    fn default_reports(&self) -> [(ClusterId, ReportingConfig); 6] {
+        use ZclDataType::{Bool, I16, I32, U16, U48};
+        let r = &self.reporting;
+        let on_off = (0, r.on_off_max_secs);
+        let voltage = (r.voltage_min_secs, r.voltage_max_secs);
+        let current = (r.current_min_secs, r.current_max_secs);
+        let power = (r.power_min_secs, r.power_max_secs);
+        let energy = (r.energy_min_secs, r.energy_max_secs);
+        let voltage_change = ZclValue::U16(r.voltage_change);
+        let current_change = ZclValue::U16(r.current_change);
+        let power_change = ZclValue::I16(r.power_change_watts);
+        let demand_change = ZclValue::I32(r.demand_change_watts);
+        const ELECTRICAL: ClusterId = ClusterId::ELECTRICAL_MEASUREMENT;
+        const METERING: ClusterId = ClusterId::METERING;
+        [
+            // Bool has no threshold: every change is reported at once, and the
+            // longest interval is only a heartbeat.
+            (ClusterId::ON_OFF, report(ATTR_ON_OFF, Bool, on_off, None)),
+            (
+                ELECTRICAL,
+                report(ATTR_RMS_VOLTAGE, U16, voltage, Some(voltage_change)),
+            ),
+            (
+                ELECTRICAL,
+                report(ATTR_RMS_CURRENT, U16, current, Some(current_change)),
+            ),
+            (
+                ELECTRICAL,
+                report(ATTR_ACTIVE_POWER, I16, power, Some(power_change)),
+            ),
+            (
+                METERING,
+                report(
+                    ATTR_CURRENT_SUMMATION_DELIVERED,
+                    U48,
+                    energy,
+                    Some(ZclValue::U48(1)),
+                ),
+            ),
+            (
+                METERING,
+                report(ATTR_INSTANTANEOUS_DEMAND, I32, energy, Some(demand_change)),
+            ),
+        ]
+    }
+}
+
+fn report(
+    attribute_id: AttributeId,
+    data_type: ZclDataType,
+    (min_interval, max_interval): (u16, u16),
+    reportable_change: Option<ZclValue>,
+) -> ReportingConfig {
+    ReportingConfig {
+        direction: ReportDirection::Send,
+        attribute_id,
+        data_type,
+        min_interval,
+        max_interval,
+        reportable_change,
     }
 }
 
 impl ProfileComponent for ZigbeePlug {
     fn configure_endpoint(&self, endpoint: EndpointBuilder) -> EndpointBuilder {
-        self.inner.configure_endpoint(endpoint)
+        endpoint
+            .cluster_server(ClusterId::BASIC)
+            .cluster_server(ClusterId::IDENTIFY)
+            .cluster_server(ClusterId::ON_OFF)
+            .cluster_server(ClusterId::ELECTRICAL_MEASUREMENT)
+            .cluster_server(ClusterId::METERING)
     }
 
     fn collect_clusters<'a>(
@@ -148,29 +224,38 @@ impl ProfileComponent for ZigbeePlug {
         endpoint: u8,
         clusters: &mut ApplicationClusters<'a>,
     ) -> Result<(), ProfileError> {
-        self.inner.collect_clusters(endpoint, clusters)
+        let owned: [&mut dyn Cluster; 3] =
+            [&mut self.on_off, &mut self.electrical, &mut self.metering];
+        for cluster in owned {
+            clusters
+                .push(ClusterRef { endpoint, cluster })
+                .map_err(|_| ProfileError::TooManyClusters)?;
+        }
+        Ok(())
     }
 
     fn expected_report_cluster_ids(&self, out: &mut ExpectedReportClusters) {
-        self.inner.expected_report_cluster_ids(out);
+        for cluster in [
+            ClusterId::ON_OFF,
+            ClusterId::ELECTRICAL_MEASUREMENT,
+            ClusterId::METERING,
+        ] {
+            let _ = out.push(cluster.0);
+        }
     }
 
-    fn expected_report_clusters(&self) -> usize {
-        self.inner.expected_report_clusters()
-    }
-
-    // `ZigbeeDevice` is now generic over its logical role `R` (see
-    // `zigbee_runtime::role`); a smart-plug image builds a `Router`, but this
-    // adapter stays role-generic so the same profile can also be reported
-    // through an end-device or relay device in host tests. The forwarded
-    // `SmartPlug::configure_default_reporting` has the identical `<M, R>`
-    // bound upstream.
     fn configure_default_reporting<M: MacDriver, R: DeviceRole>(
         &self,
         endpoint: u8,
         device: &mut ZigbeeDevice<M, R>,
     ) -> Result<(), ProfileError> {
-        self.inner.configure_default_reporting(endpoint, device)
+        for (cluster, config) in self.default_reports() {
+            device
+                .reporting_mut()
+                .configure_for_cluster(endpoint, cluster.0, config)
+                .map_err(ProfileError::Reporting)?;
+        }
+        Ok(())
     }
 }
 
@@ -185,18 +270,24 @@ fn milliwatts_to_watts(milliwatts: i32) -> i16 {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
-    use zigbee_zcl::ClusterId;
-    use zigbee_zcl::clusters::electrical::{
-        ATTR_AC_CURRENT_DIVISOR, ATTR_ACTIVE_POWER, ATTR_RMS_CURRENT, ATTR_RMS_VOLTAGE,
-    };
+    use std::format;
+    use std::string::String;
+    use std::vec::Vec;
+    use zigbee_mac::mock::MockMac;
+    use zigbee_runtime::profile::{ApplicationProfile, SmartPlug};
+    use zigbee_runtime::role::EndDevice;
+    use zigbee_zcl::ZclStatus;
+    use zigbee_zcl::clusters::electrical::ATTR_AC_CURRENT_DIVISOR;
     use zigbee_zcl::clusters::on_off::CMD_ON_WITH_TIMED_OFF;
 
     #[test]
     fn the_start_up_setting_is_the_standard_attribute() {
-        let mut profile = ZigbeePlug::new(SmartPlugReporting::default()).unwrap();
+        let mut profile = ZigbeePlug::new(SmartPlugReporting::default());
         assert_eq!(profile.start_up(), 0xFF, "previous");
-        let on_off = profile.inner_mut().on_off_mut();
+        let on_off = profile.on_off_mut();
         // As a Write Attributes command does it.
         let mut write = |value| {
             on_off
@@ -209,8 +300,7 @@ mod tests {
         profile.set_start_up(0x00);
         assert_eq!(profile.start_up(), 0x00);
         let definition = *profile
-            .inner()
-            .on_off()
+            .on_off
             .attributes()
             .find(ATTR_START_UP_ON_OFF)
             .unwrap();
@@ -219,11 +309,10 @@ mod tests {
 
     #[test]
     fn a_timed_on_has_a_remaining_time_and_a_plain_one_has_none() {
-        let mut profile = ZigbeePlug::new(SmartPlugReporting::default()).unwrap();
+        let mut profile = ZigbeePlug::new(SmartPlugReporting::default());
         profile.local_set_on(true);
         assert_eq!(profile.on_time_ms(), None);
         profile
-            .inner_mut()
             .on_off_mut()
             .handle_command(CMD_ON_WITH_TIMED_OFF, &[0, 50, 0, 0, 0])
             .unwrap();
@@ -236,7 +325,7 @@ mod tests {
 
     #[test]
     fn sample_uses_zha_friendly_scaling() {
-        let mut profile = ZigbeePlug::new(SmartPlugReporting::default()).unwrap();
+        let mut profile = ZigbeePlug::new(SmartPlugReporting::default());
         profile.update_sample(ElectricalSample {
             voltage_mv: 230_040,
             current_ma: 1_234,
@@ -245,7 +334,7 @@ mod tests {
             total_energy_uwh: 12_345_678_000,
         });
 
-        let electrical = profile.inner().electrical().attributes();
+        let electrical = profile.electrical().attributes();
         assert_eq!(
             electrical.get(ATTR_RMS_VOLTAGE),
             Some(&ZclValue::U16(2_300))
@@ -259,7 +348,7 @@ mod tests {
             electrical.get(ATTR_AC_CURRENT_DIVISOR),
             Some(&ZclValue::U16(1_000))
         );
-        assert_eq!(profile.inner().total_energy_delivered_wh(), Some(12_345));
+        assert_eq!(profile.total_energy_delivered_wh(), 12_345);
     }
 
     #[test]
@@ -270,7 +359,7 @@ mod tests {
 
     #[test]
     fn local_toggle_matches_a_network_toggle_command() {
-        let mut profile = ZigbeePlug::new(SmartPlugReporting::default()).unwrap();
+        let mut profile = ZigbeePlug::new(SmartPlugReporting::default());
         assert!(!profile.is_on());
         profile.local_toggle();
         assert!(profile.is_on());
@@ -280,7 +369,7 @@ mod tests {
 
     #[test]
     fn local_set_on_forces_the_attribute_regardless_of_current_state() {
-        let mut profile = ZigbeePlug::new(SmartPlugReporting::default()).unwrap();
+        let mut profile = ZigbeePlug::new(SmartPlugReporting::default());
         profile.local_set_on(true);
         assert!(profile.is_on());
         profile.local_set_on(true);
@@ -291,7 +380,7 @@ mod tests {
 
     #[test]
     fn interview_completion_uses_the_smart_plug_report_clusters() {
-        let profile = ZigbeePlug::new(SmartPlugReporting::default()).unwrap();
+        let profile = ZigbeePlug::new(SmartPlugReporting::default());
         let mut expected = ExpectedReportClusters::new();
         profile.expected_report_cluster_ids(&mut expected);
         assert_eq!(
@@ -302,5 +391,60 @@ mod tests {
                 ClusterId::METERING.0,
             ]
         );
+    }
+
+    /// The plug replaces the core's archetype to save RAM; endpoint and default
+    /// reporting must stay the same.
+    #[test]
+    fn endpoint_and_reporting_match_the_core_archetype() {
+        fn describe(profile: &impl ApplicationProfile) -> (Vec<u16>, String) {
+            let mut device: ZigbeeDevice<_, EndDevice> =
+                ZigbeeDevice::builder(MockMac::new([0x22; 8]))
+                    .endpoint(
+                        1,
+                        HOME_AUTOMATION_PROFILE_ID,
+                        DeviceId::MAINS_POWER_OUTLET,
+                        |ep| profile.configure_endpoint(ep),
+                    )
+                    .build();
+            profile.configure_default_reporting(&mut device).unwrap();
+            let clusters = device
+                .bdb()
+                .zdo()
+                .find_endpoint(1)
+                .unwrap()
+                .input_clusters
+                .to_vec();
+            let mut reports = String::new();
+            for cluster in [
+                ClusterId::ON_OFF,
+                ClusterId::ELECTRICAL_MEASUREMENT,
+                ClusterId::METERING,
+            ] {
+                for attribute in 0..0x0600 {
+                    if let Some(config) = device.reporting().get_config(
+                        1,
+                        cluster.0,
+                        ReportDirection::Send,
+                        AttributeId(attribute),
+                    ) {
+                        reports += &format!("{cluster:?} {config:?}\n");
+                    }
+                }
+            }
+            (clusters, reports)
+        }
+
+        let core = SmartPlug::new(SmartPlugReporting::default()).with_metering(UNIT_KWH, 1, 1_000);
+        let core = DeviceProfile::new(
+            1,
+            HOME_AUTOMATION_PROFILE_ID,
+            DeviceId::MAINS_POWER_OUTLET,
+            core,
+        );
+        let plug = ZigbeePlug::new(SmartPlugReporting::default()).into_device_profile(1);
+        let (clusters, reports) = describe(&plug);
+        assert_eq!(reports.lines().count(), 6);
+        assert_eq!((clusters, reports), describe(&core));
     }
 }

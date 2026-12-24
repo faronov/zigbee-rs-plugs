@@ -7,9 +7,7 @@ use zigbee_runtime::profile::{DeviceProfile, SmartPlugReporting};
 pub type PlugProfile = DeviceProfile<ZigbeePlug>;
 
 pub fn plug_profile() -> PlugProfile {
-    ZigbeePlug::new(SmartPlugReporting::default())
-        .expect("the static smart-plug scaling is valid")
-        .into_device_profile(ENDPOINT)
+    ZigbeePlug::new(SmartPlugReporting::default()).into_device_profile(ENDPOINT)
 }
 
 #[cfg(test)]

@@ -71,8 +71,7 @@ impl OnboardFlashToken for tlsr8258_zbeacon_ts011f_bl0937::OnboardFlash {}
 /// Exclusive right to build the APS binding/group/link-key journal. Reserved:
 /// no image opens it yet (see the firmware README's RAM budget).
 pub struct ApsTablePartition(());
-/// Exclusive right to build the Green Power Proxy Table journal. Reserved, as
-/// [`ApsTablePartition`].
+/// Exclusive right to build the Green Power Proxy Table journal.
 pub struct GpProxyPartition(());
 /// Exclusive right to build the Zigbee child-table journal.
 pub struct ChildTablePartition(());

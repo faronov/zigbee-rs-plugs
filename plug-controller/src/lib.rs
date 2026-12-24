@@ -17,7 +17,7 @@ pub mod state_log;
 pub use button::{
     ButtonAction, ButtonDebouncer, ButtonEdge, ButtonGesture, ButtonGestureEvent, button_action,
 };
-pub use indicator::{NetworkStatus, status_led_on};
+pub use indicator::{FlashStop, NetworkStatus, status_led_on};
 pub use liveness::{MAX_SILENCE_RELAY_CLOSED_MS, MAX_SILENCE_RELAY_OPEN_MS, MainLoopHeartbeat};
 pub use service::{
     BUTTON_DEBOUNCE_MS, ControlService, ENERGY_STEP_UWH, FACTORY_RESET_HOLD_MS, FlashWork,

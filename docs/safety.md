@@ -31,7 +31,8 @@ the wrong one can read or erase the wrong factory sector.
 TLSR8258 products reserve:
 
 - `0x64000..0x6C000` for the plug state, including a latched fault;
-- `0x6C000..0x70000` for the APS-table and Green Power journals (not used yet);
+- `0x6C000..0x6E000` for the APS-table journal (not used yet);
+- `0x6E000..0x70000` for the Green Power Proxy Table;
 - `0x70000..0x72000` for the child-table journal;
 - `0x74000..0x76000` for credentials and frame-counter bounds.
 
@@ -303,7 +304,9 @@ the journals of the network stack alike.
   at most 1.9 s, or 2.9 s if the relay has just closed; the network waits so long.
   After 30 s without a good reading the relay opens with a storage fault, and then the
   sector is erased.
-- **Nothing is reported as stored before it is.** A store waits, or fails.
+- **Nothing is reported as stored before it is.** A store waits, or fails. A Green
+  Power frame is passed on only after its counter is stored, and a factory reset
+  looks for a network only after the pairings are gone.
 
 Under a constant load inside the limits, neither happens with the ordinary traffic of
 a busy router: the relay never opens for this, and no store waits for an erase.
@@ -326,10 +329,36 @@ The parts are rated for 100,000 erases of each sector.
 | Frame counters, busy router | 16,000 own frames: 4 h (estimated) | 2 | 90 years |
 | Frame counters, quiet router | 2 days (estimated) | 2 | over 1,000 years |
 | Child table | 8 changes | 2 | 1.6 million changes |
+| Green Power, one press every minute | 1.6 h | 2 | 36 years |
+| Green Power, sensor every minute | 4 days | 2 | over 1,000 years |
+| Green Power, new pairings | 2 changes | 2 | 400,000 changes |
 | Every start | erases one sector of each | | 100,000 starts |
 
-The flash chip's status register, with its lock bits, is never written: neither this
-firmware nor the core has a command for it.
+### Locked flash
+
+The stock firmware locks its whole flash chip. This firmware opens it once, at the
+first start after the stock firmware:
+
+- before anything else runs, with the relay open and only with a good supply;
+- only for chips whose lock bits are known, with one write, which is read back;
+- never when the journals are writable already. So the chip's status register is
+  written once, not with every record. The bits for the write protect pin and the
+  one-time bits keep their value.
+
+From then on the chip does not protect the bootloader and the factory data on every
+part. So the flash driver itself refuses every erase and every page outside
+`0x64000..0x76000`, whoever asks.
+
+**If the chip cannot be used, the plug stops with the relay open** until it is
+plugged in again. The LED tells why:
+
+| LED | Meaning |
+|---|---|
+| Two short flashes, pause | unknown flash chip; nothing was written |
+| Three short flashes, pause | the chip did not unlock |
+| On all the time | supply too low, or another error at the start |
+
+There is no reset in this state, because every start may write the lock bits once.
 
 If the plug state finds neither room nor a moment for an erase, the energy is only
 counted in RAM until it does; a power cut then loses it. A new "off" setting is still
@@ -396,9 +425,10 @@ load. Simulate the meter:
    watchdog reset only. The scratch registers survive that reset and are zero
    after a power cycle, also after a short one.
 3. **Flash lock.** Stock locks the whole chip at its start (`0x1C`), and opens
-   only `0xC0000` and above for its own writes (`0x18`). Both cover everything this
-   firmware stores, and nothing here clears it. The plug then reports a storage fault and never closes the relay. Read the
-   status register after flashing; it must not lock `0x64000..0x76000`.
+   only `0xC0000` and above for its own writes (`0x18`). Read the chip's id and its
+   status register before the first start, after it, and after a second one. The
+   first must open `0x64000..0x76000`, the second must change nothing. Which chips
+   the plugs have is unknown.
    **Flash times.** Measure a page and a sector erase, warm and cold. Then **flash
    interruption.** Cut the power during a trip, a record, the 4 s before a
    restart and a sector erase, many times, and compare each next start with the

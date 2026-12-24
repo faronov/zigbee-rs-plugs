@@ -35,7 +35,7 @@ explicitly enable parent capability.
 ## Required core revision and toolchain
 
 The manifests fetch the core crates from immutable `zigbee-rs` revision
-[`ebafbd9d49efd7787b19ff6676e675f1df325971`](https://github.com/faronov/zigbee-rs/tree/ebafbd9d49efd7787b19ff6676e675f1df325971);
+[`37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6`](https://github.com/faronov/zigbee-rs/tree/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6);
 no adjacent checkout is required.
 
 Firmware builds require the modern-tc32
@@ -107,7 +107,7 @@ The products reserve:
 | `0x00000..0x64000` | firmware image budget |
 | `0x64000..0x6C000` | plug state: relay, fault, start-up setting, energy; eight sectors |
 | `0x6C000..0x6E000` | reserved: APS bindings, groups, application link keys |
-| `0x6E000..0x70000` | reserved: Green Power Proxy Table |
+| `0x6E000..0x70000` | durable Green Power Proxy Table |
 | `0x70000..0x72000` | durable child-table journal |
 | `0x72000..0x74000` | not used |
 | `0x74000..0x76000` | credentials and crash-safe frame-counter bounds |
@@ -128,14 +128,14 @@ replace the stock bootloader.
 
 ## Current measured builds
 
-Local measurements of 2026-12-23 with zigbee-rs core `ebafbd9`,
+Local measurements of 2026-12-24 with zigbee-rs core `37a9ea6`,
 `tc32-1.98.1-20261003-31a272` and LLVM tail merging. Every entry passed all
 gates. They are build evidence, not release identifiers or hardware proof.
 
 | Product | Image | Headroom to `0x64000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
 |---|---:|---:|---:|---:|---:|
-| `tz3000-w0qqde0g` | 312,184 B | 97,416 B | 3,268 B | 38,556 B | **1,316 B** |
-| `tz3000-gjnozsaz-1m` | 312,184 B | 97,416 B | 3,268 B | 38,556 B | **1,316 B** |
+| `tz3000-w0qqde0g` | 343,604 B | 65,996 B | 3,412 B | 39,440 B | **432 B** |
+| `tz3000-gjnozsaz-1m` | 343,604 B | 65,996 B | 3,412 B | 39,440 B | **432 B** |
 
 Static RAM counts from `0x840000` and includes the RAM code, the 2,304 B
 instruction cache, all long-lived objects and the radio DMA buffers. Above it
@@ -151,21 +151,28 @@ RAM is the tight resource, not flash. All images keep the core's full router
 tables: 32 neighbours including children, 32 routes, 8 held frames for
 sleepy children.
 
-Green Power (Proxy Basic on endpoint 242) is implemented and host-tested in
-`plug-router-app/green-power`, but **does not fit at this core revision**. It is
-about 1 KB short, or 2.5 KB with durable bindings. The image itself would grow
-to about 340 KB, which fits.
+Both images are a Green Power Proxy Basic on endpoint 242 and keep the Proxy
+Table in flash. A change counts only
+[once it is stored](../../docs/safety.md#flash-and-the-control-interrupt).
+Bindings and groups are not stored yet: that needs about 1 KB more than is left.
 
-Making room by shrinking the router would cost, per product:
+Two choices make room without touching the router tables:
+
+- the local endpoint tables hold two endpoints (`compact-endpoints`), the plug
+  and Green Power;
+- the plug has its own Electrical Measurement cluster (`PlugElectrical`) with
+  only the attributes it measures. That saves 560 B, and clients no longer see
+  DC values, reactive and apparent power or a power factor that are always 0,
+  or a fixed 50 Hz.
+
+The stack, the guard and the 4 KiB gap are safety margins, not a reserve.
+Shrinking the router would cost:
 
 | Saving | Costs |
 |---|---|
 | 40 B | one of 32 neighbour/child entries |
 | 18 B | one of 32 routes, with its bookkeeping |
 | 144 B | one of 8 frames held for sleepy children |
-
-That is not worth it, and the stack, the guard and the 4 KiB gap are safety
-margins. The room has to come from core tables that hold nothing on a plug.
 
 ## Button behavior
 
@@ -222,12 +229,12 @@ The linked-image gate proves that every product image contains:
 
 - TLSR8258 `HardwareAes128` and `install_aes_engine`;
 - typed `zigbee_runtime::role::Router`;
-- the parent/child-serving path and `ChildTableJournal`.
+- the parent/child-serving path, `ChildTableJournal` and `GpProxyJournal`.
 
 `scripts/tlsr8258-firmware.sh` also fails the build if the SRAM-resident flash
 routines call into flash, if less than 4 KiB separates static RAM from the
 stack guard, or if a statically analyzed call chain outgrows its budget. The
-worst chain is 13,816 B of the 20,480 B stack, and 564 B of the 1 KiB interrupt
+worst chain is 13,848 B of the 20,480 B stack, and 572 B of the 1 KiB interrupt
 stack, including the flash voltage guard. This is a static bound; no
 stack-paint measurement exists.
 

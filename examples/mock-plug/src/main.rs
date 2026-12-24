@@ -26,8 +26,7 @@ fn main() {
         total_energy_uwh: energy.total_uwh(),
     };
 
-    let mut profile =
-        ZigbeePlug::new(SmartPlugReporting::default()).expect("fixed scaling is valid");
+    let mut profile = ZigbeePlug::new(SmartPlugReporting::default());
     profile.update_sample(sample);
 
     let violation = ProtectionConfig::DEFAULT.violation(Reading {
@@ -38,5 +37,5 @@ fn main() {
     });
     assert_eq!(violation, None);
 
-    assert_eq!(profile.inner().total_energy_delivered_wh(), Some(1_000));
+    assert_eq!(profile.total_energy_delivered_wh(), 1_000);
 }

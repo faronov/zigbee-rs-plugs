@@ -38,11 +38,11 @@ The locked release build and verifier currently report:
 
 | Measurement | Value |
 |---|---:|
-| Flash payload / linked span | 226,448 B / 226,452 B |
+| Flash payload / linked span | 227,296 B / 227,300 B |
 | Application region | 475,136 B (`0x4000..0x78000`) |
-| Flash headroom before application journal | 248,684 B |
-| Static RAM (`data+bss`) | 21,324 B |
-| Static RAM headroom before accounting for stack | 44,212 B |
+| Flash headroom before application journal | 247,836 B |
+| Static RAM (`data+bss`) | 20,812 B |
+| Static RAM headroom before accounting for stack | 44,724 B |
 
 This is build proof, not lab proof. No BRD4181A GPIO waveform, internal-flash
 write, radio packet, association, Zigbee report, reset sequence, current draw,
@@ -146,7 +146,7 @@ field is `0x2DD64` (187,748 bytes), ending at the last non-erased stock byte.
 The dump is not published because it contains live Zigbee identity/security
 state.
 
-An image of about 311 KB would end before the plug state at `0x64000`, but
+An image of about 344 KB would end before the plug state at `0x64000`, but
 the journals themselves do not fit this device, see the matrix above.
 
 Relevant stock regions and replacement consequences:
@@ -156,7 +156,7 @@ Relevant stock regions and replacement consequences:
 | `0x34000..0x3D000` | Zigbee network/security/table NV | Overlapped by the larger Rust image; stock network state cannot be resumed |
 | `0x40000..0x74000` | erased OTA staging bank | Partly consumed by the Rust image and by child/app journals; not an available OTA slot |
 | `0x64000..0x6C000` | within the stock staging area | Rust plug state |
-| `0x6C000..0x70000` | within the stock staging area | reserved for two Rust journals |
+| `0x6C000..0x70000` | within the stock staging area | one reserved Rust journal and the Rust Green Power journal |
 | `0x70000..0x72000` | within the stock staging area | Rust child-table journal |
 | `0x74000..0x76000` | metering calibration/protection configuration | Rust security journal; first Rust commissioning starts a new journal |
 | `0x76000..0x77000` | factory EUI-64 sector | Preserved and used unchanged |
@@ -192,7 +192,7 @@ Every product uses:
 | `0x00000..0x64000` | firmware budget |
 | `0x64000..0x6C000` | plug state, eight sectors |
 | `0x6C000..0x6E000` | reserved for the APS-table journal |
-| `0x6E000..0x70000` | reserved for the Green Power Proxy Table |
+| `0x6E000..0x70000` | Green Power Proxy Table |
 | `0x70000..0x72000` | child-table journal |
 | `0x72000..0x74000` | not used |
 | `0x74000..0x76000` | security/counter journal |
