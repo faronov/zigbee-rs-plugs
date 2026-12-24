@@ -117,6 +117,7 @@ boards/                 fitted pins and exclusive physical resources
 products/               identity, policy, storage, and memory layout
 plug-storage/           TLSR8258 child/app/security partition mechanisms
 firmware/               platform composition roots
+tools/tuya-ota/         OTA file for a stock Tuya plug, and its simulation
 link/                   canonical TLSR8258 linker scripts
 scripts/                build and post-link validation helpers
 docs/                   architecture, hardware, evidence, and safety

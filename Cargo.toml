@@ -10,6 +10,7 @@ members = [
     "plug-hardware",
     "plug-storage",
     "products/*",
+    "tools/tuya-ota",
     "zigbee-plug-profile",
 ]
 # `firmware/tlsr8258-plug` is a `no_std`/`no_main` tc32 binary crate with its
@@ -20,7 +21,7 @@ members = [
 # never tries to cross-compile it or inherit its target override; it is
 # built/checked only through `scripts/tlsr8258-firmware.sh` or the
 # `build-tc32.yml` workflow, from its own directory.
-exclude = ["firmware/tlsr8258-plug"]
+exclude = ["firmware/tlsr8258-plug", "firmware/tuya-return"]
 
 [workspace.package]
 version = "0.1.0-alpha.1"

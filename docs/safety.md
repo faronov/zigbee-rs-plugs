@@ -318,6 +318,9 @@ Then with a real BL0942, by a competent person and with calibrated instruments:
 7. **Frames of a real chip.** Log an hour at zero load and at a steady load. No
    frame may be implausible or suspect. Confirm the 400 ms RMS window, the one
    cycle of the fast current, and that the voltage register always moves.
+   A **partly failed RMS channel under a switched load is not detected**: with
+   20 A for 2.4 s in every 3.2 s (17.32 A RMS) and an RMS value that stays low,
+   the simulated guard never trips. Decide on a rule from these logs.
 8. **Calibration** of voltage, current, power and energy against a reference
    meter. The present factors are those of the reference board.
 9. **Real switched loads:** motor, compressor, burst-controlled heater, dimmer,
