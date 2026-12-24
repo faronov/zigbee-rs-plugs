@@ -21,7 +21,7 @@ use zigbee_plug_core::{Fault, ProtectionConfig, SafetyGuard, StartupCause};
 use crate::button::{ButtonAction, ButtonGesture, button_action};
 use crate::indicator::{NetworkStatus, status_led_on};
 use crate::liveness::MainLoopHeartbeat;
-use crate::state_log::{PlugState, StartUp, StateLog, StorageError, StoredRelay};
+use crate::state_log::{ENERGY_STEP_UWH, PlugState, StartUp, StateLog, StorageError, StoredRelay};
 
 pub const BUTTON_DEBOUNCE_MS: u32 = 30;
 /// Hold time for pairing or a factory reset.
@@ -33,14 +33,46 @@ pub const MAX_WATCHDOG_RESETS: u8 = 3;
 /// Running time with a working meter, no exceeded limit and no fault that
 /// forgives earlier watchdog resets.
 pub const HEALTHY_RUNNING_MS: u32 = 3_600_000;
-/// Interval between two records that only bring the energy up to date.
-pub const ENERGY_INTERVAL_MS: u32 = 60_000;
 /// Shortest time between two records for an ordinary change. Faults and
 /// everything else that keeps the relay open do not wait for it.
 pub const ORDINARY_INTERVAL_MS: u32 = 10_000;
 /// How long the interrupt may fail to write an inhibit before the relay opens.
 /// The flash can be busy with the main loop for a moment.
 const SECURE_RETRY_MS: u32 = 500;
+/// With the relay closed a sector erase must start this soon after a reading.
+/// The next request is then at least 700 ms away, and an erase takes less.
+const ERASE_AFTER_READING_MS: u32 = 100;
+/// How long an erase that is needed now waits for a low load.
+const ERASE_LOW_LOAD_WAIT_MS: u32 = 15_000;
+/// How long it waits at all before the relay opens for it.
+const ERASE_WAIT_MS: u32 = 30_000;
+/// So many energy steps behind, one exact record replaces them.
+const MAX_COUNTED_STEPS: u64 = 8;
+
+/// What the main loop wants to do with the flash while the interrupt waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashWork {
+    /// Program one page, up to 7 ms with the look at the supply.
+    Page,
+    /// Erase one sector, up to 0.8 s, long before it is needed.
+    EraseAhead,
+    /// The same, while the sector in use is almost full.
+    EraseSoon,
+    /// Something waits for this erase.
+    EraseNow,
+}
+
+/// What became of [`ControlService::store`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Stored {
+    /// Nothing is left to store.
+    Done,
+    /// The meter is answering. Try again: this ends within 0.2 s.
+    MeterAnswers,
+    /// Both sectors are full. See [`ControlService::make_room`].
+    NoRoom,
+}
 
 /// Levels to drive after a tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +112,10 @@ pub struct ControlService<F> {
     stored_ms: u32,
     /// Since when an inhibit waits to be written.
     unsecured_ms: Option<u32>,
+    /// A request to the meter is not answered yet.
+    meter_answers: bool,
+    /// Since when a [`FlashWork::EraseNow`] waits.
+    erase_waits_ms: Option<u32>,
 }
 
 impl<F: NorFlash> ControlService<F> {
@@ -117,9 +153,17 @@ impl<F: NorFlash> ControlService<F> {
             None if permitted && state.restores() => guard.restore(now_ms),
             None => {}
         }
-        if (state != *log.state() || !log.is_written()) && log.store(state).is_err() {
+        let is_stored = (state == *log.state() && log.is_written())
+            || log.store(state) == Ok(true)
+            || (log.make_room().is_ok() && log.store(state) == Ok(true));
+        if !is_stored {
             // The interrupt keeps trying to store this.
             guard.latch(Fault::Storage);
+        }
+        // The relay is open and nothing runs yet: the best time of all for an
+        // erase. A failure shows when a record needs the room.
+        if !log.has_room() {
+            let _ = log.make_room();
         }
         Ok(Self {
             attribute_on: guard.wants_on(),
@@ -135,6 +179,8 @@ impl<F: NorFlash> ControlService<F> {
             log,
             stored_ms: now_ms.wrapping_sub(ORDINARY_INTERVAL_MS),
             unsecured_ms: None,
+            meter_answers: false,
+            erase_waits_ms: None,
         })
     }
 
@@ -226,6 +272,75 @@ impl<F: NorFlash> ControlService<F> {
         self.unsecured_ms.is_none()
     }
 
+    /// Tell whether the meter still owes an answer. The platform does this in
+    /// every interrupt.
+    pub const fn note_meter(&mut self, owes_answer: bool) {
+        self.meter_answers = owes_answer;
+    }
+
+    /// Whether the main loop may keep the interrupt waiting for `work` now.
+    ///
+    /// Never while the meter answers: its bytes would be lost. A sector is
+    /// erased with the relay open, or, once it is getting urgent, right after a
+    /// reading in which nothing was wrong and the load was low.
+    ///
+    /// [`FlashWork::EraseNow`] waits for the low load only for 15 s. A limit
+    /// that is exceeded never lets it through: the relay opens first. If no
+    /// moment comes in 30 s, the relay opens for the erase.
+    pub fn allows(&mut self, now_ms: u32, work: FlashWork) -> bool {
+        let waited_ms = match work {
+            FlashWork::EraseNow => now_ms.wrapping_sub(*self.erase_waits_ms.get_or_insert(now_ms)),
+            _ => 0,
+        };
+        if self.meter_answers {
+            return false;
+        }
+        if work == FlashWork::Page {
+            return true;
+        }
+        let allowed = self.is_secured()
+            && if self.guard.relay_on() {
+                work != FlashWork::EraseAhead
+                    && self.guard.has_just_read(now_ms, ERASE_AFTER_READING_MS)
+                    && (self.guard.is_load_low() || waited_ms >= ERASE_LOW_LOAD_WAIT_MS)
+            } else {
+                true
+            };
+        if allowed {
+            if work == FlashWork::EraseNow {
+                self.erase_waits_ms = None;
+            }
+        } else if waited_ms >= ERASE_WAIT_MS && self.guard.relay_on() {
+            self.guard.latch(Fault::Storage);
+        }
+        allowed
+    }
+
+    /// Have an erased sector ready for the records to come, one erase at most.
+    /// `at_once`: a record waits for it.
+    ///
+    /// Returns whether one is ready.
+    pub fn make_room(&mut self, now_ms: u32, at_once: bool) -> Result<bool, StorageError> {
+        if self.log.has_room() {
+            return Ok(true);
+        }
+        let work = if at_once {
+            FlashWork::EraseNow
+        } else if self.log.is_almost_full() {
+            FlashWork::EraseSoon
+        } else {
+            FlashWork::EraseAhead
+        };
+        if !self.allows(now_ms, work) {
+            return Ok(false);
+        }
+        if let Err(error) = self.log.make_room() {
+            self.shut_down(now_ms);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     /// Whether a power cut now may find the relay state that is stored.
     fn stored_relay_holds(&self) -> bool {
         match self.log.state().relay {
@@ -236,22 +351,24 @@ impl<F: NorFlash> ControlService<F> {
         }
     }
 
-    /// The main loop's turn to store: a new record for every change, or for
-    /// the energy. `at_once` ignores the interval between ordinary changes.
+    /// The main loop's turn to store: a new record for every change, and a mark
+    /// for every 10 Wh. `at_once` ignores the interval between ordinary changes.
     ///
     /// Only a change that lets a restart close the relay waits for that
     /// interval. One that forbids it is stored now, for example the setting
     /// "off".
     ///
-    /// Returns whether a record was written. A failure is fatal for the caller,
-    /// so it opens the relay, and [`secure`](Self::secure) withdraws whatever
-    /// the failed append left behind.
+    /// Without room for a record nothing is lost but the energy since the last
+    /// mark: what a restart must not find any more is withdrawn at once.
+    ///
+    /// A failure is fatal for the caller, so it opens the relay, and
+    /// [`secure`](Self::secure) withdraws whatever the failed append left behind.
     pub fn store(
         &mut self,
         now_ms: u32,
         main_loop: MainLoopState,
         at_once: bool,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<Stored, StorageError> {
         let stored = *self.log.state();
         let fault = self.guard.inhibit();
         // Other faults are no reason to forget how often the plug hung.
@@ -281,19 +398,45 @@ impl<F: NorFlash> ControlService<F> {
             || (fault.is_some() && fault != stored.fault)
             || (stored.restores() && !state.restores())
             || state.watchdog_resets != stored.watchdog_resets;
+        // Every way to open the relay changes one of these, so the exact energy
+        // follows.
         let changed =
             relay != stored.relay || fault != stored.fault || state.start_up != stored.start_up;
         let age_ms = now_ms.wrapping_sub(self.stored_ms);
-        if !(urgent || (changed && age_ms >= ORDINARY_INTERVAL_MS) || age_ms >= ENERGY_INTERVAL_MS)
-        {
-            return Ok(false);
+        let behind_uwh = state.energy_uwh.saturating_sub(stored.energy_uwh);
+        let exact = urgent
+            || (changed && age_ms >= ORDINARY_INTERVAL_MS)
+            || behind_uwh > MAX_COUNTED_STEPS * ENERGY_STEP_UWH;
+        if !exact && behind_uwh < ENERGY_STEP_UWH {
+            return Ok(Stored::Done);
         }
-        if let Err(error) = self.log.store(state) {
-            self.shut_down(now_ms);
-            return Err(error);
+        if self.meter_answers {
+            return Ok(Stored::MeterAnswers);
         }
-        self.stored_ms = now_ms;
-        Ok(true)
+        let forbids = stored.restores() && !state.restores();
+        let result = self.append(state, exact, forbids);
+        match result {
+            Ok(Stored::Done) if exact => self.stored_ms = now_ms,
+            Ok(_) => {}
+            Err(_) => self.shut_down(now_ms),
+        }
+        result
+    }
+
+    /// A mark, or a record if it has to be exact or no mark fits.
+    fn append(
+        &mut self,
+        state: PlugState,
+        exact: bool,
+        forbids: bool,
+    ) -> Result<Stored, StorageError> {
+        if (!exact && self.log.count_energy()?) || self.log.store(state)? {
+            return Ok(Stored::Done);
+        }
+        if forbids {
+            self.log.withdraw_relay()?;
+        }
+        Ok(Stored::NoRoom)
     }
 
     /// Exchange the relay wish with the OnOff attribute.

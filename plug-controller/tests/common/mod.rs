@@ -8,7 +8,7 @@ use std::rc::Rc;
 use embedded_storage::nor_flash::{
     ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
 };
-use zigbee_plug_controller::{ControlService, MainLoopState, Outputs, StartUp};
+use zigbee_plug_controller::{ControlService, MainLoopState, Outputs, StartUp, Stored};
 use zigbee_plug_core::{Fault, ProtectionConfig, Reading, RetainedMark};
 
 pub const SECTOR: usize = 4096;
@@ -136,6 +136,9 @@ impl NorFlash for Flash {
     fn erase(&mut self, from: u32, to: u32) -> Result<(), PowerCut> {
         assert!(from.is_multiple_of(SECTOR as u32) && to == from + SECTOR as u32);
         let nor = &mut *self.0.borrow_mut();
+        if nor.steps_left == 0 {
+            return Err(PowerCut);
+        }
         nor.erases += 1;
         for start in (from as usize..to as usize).step_by(256) {
             nor.step()?;
@@ -146,6 +149,19 @@ impl NorFlash for Flash {
 
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), PowerCut> {
         assert!(offset.is_multiple_of(4) && bytes.len().is_multiple_of(4));
+        let start = offset as usize;
+        assert!(
+            self.0.borrow().bytes[start..start + bytes.len()]
+                .iter()
+                .all(|byte| *byte == 0xFF),
+            "programmed twice"
+        );
+        self.program(offset, bytes)
+    }
+}
+
+impl Flash {
+    fn program(&self, offset: u32, bytes: &[u8]) -> Result<(), PowerCut> {
         let nor = &mut *self.0.borrow_mut();
         if nor.steps_left == 0 {
             return Err(PowerCut);
@@ -157,9 +173,8 @@ impl NorFlash for Flash {
         };
         let start = offset as usize;
         for (index, &value) in bytes.iter().enumerate() {
-            assert_eq!(nor.bytes[start + index], 0xFF, "programmed twice");
             for bit in 0..8 {
-                if value & (1 << bit) == 0 {
+                if nor.bytes[start + index] & !value & (1 << bit) != 0 {
                     bits_left = bits_left.checked_sub(1).ok_or(PowerCut)?;
                     nor.step()?;
                     nor.bytes[start + index] &= !(1 << bit);
@@ -167,6 +182,41 @@ impl NorFlash for Flash {
             }
         }
         Ok(())
+    }
+}
+
+/// The same flash as the TLSR8258 uses it: single bytes, which can be
+/// programmed again to clear more bits.
+#[derive(Clone)]
+pub struct ByteFlash(pub Flash);
+
+impl ErrorType for ByteFlash {
+    type Error = PowerCut;
+}
+
+impl ReadNorFlash for ByteFlash {
+    const READ_SIZE: usize = 1;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), PowerCut> {
+        self.0.read(offset, bytes)
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+impl NorFlash for ByteFlash {
+    const WRITE_SIZE: usize = 1;
+    const ERASE_SIZE: usize = SECTOR;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), PowerCut> {
+        self.0.erase(from, to)
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), PowerCut> {
+        assert_eq!(offset / 256, (offset + bytes.len() as u32 - 1) / 256);
+        self.0.program(offset, bytes)
     }
 }
 
@@ -303,8 +353,14 @@ impl Plug {
         let _ = self.service.exchange_relay(self.now_ms, None);
         // Power is gone if this fails.
         let _ = self.service.store(self.now_ms, self.main_state, false);
+        let _ = self.service.make_room(self.now_ms, false);
         self.service.secure(self.now_ms);
         self.service.note_main_loop(self.now_ms);
+    }
+
+    /// A record that does not wait. `false` if the flash refused it.
+    pub fn store_now(&mut self) -> bool {
+        self.service.store(self.now_ms, self.main_state, true) == Ok(Stored::Done)
     }
 
     pub fn run(&mut self, duration_ms: u32) {
@@ -368,11 +424,7 @@ impl Plug {
             }
             *self = Self::start_on(flash, &remains, Meter::Reads(GOOD));
             self.run(200);
-            if self
-                .service
-                .store(self.now_ms, self.main_state, true)
-                .is_ok()
-            {
+            if self.store_now() {
                 return;
             }
         }

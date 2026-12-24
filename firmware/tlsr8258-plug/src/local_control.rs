@@ -126,6 +126,7 @@ impl Control {
             LinkEvent::Lost => self.service.guard_mut().on_lost(),
             LinkEvent::Idle => {}
         }
+        self.service.note_meter(self.link.is_waiting());
 
         let Outputs {
             relay_on,

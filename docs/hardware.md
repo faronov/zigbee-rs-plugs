@@ -146,7 +146,7 @@ field is `0x2DD64` (187,748 bytes), ending at the last non-erased stock byte.
 The dump is not published because it contains live Zigbee identity/security
 state.
 
-An image of about 306 KB would end before the first journal at `0x6C000`, but
+An image of about 311 KB would end before the first journal at `0x6C000`, but
 the journals themselves do not fit this device, see the matrix above.
 
 Relevant stock regions and replacement consequences:

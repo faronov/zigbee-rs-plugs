@@ -8,7 +8,7 @@ use router_app::{ApsTableLifecycle, NoApsTables, NoObserver, ParentRouterApp};
 use zigbee_mac::MacDriver;
 #[cfg(feature = "router")]
 use zigbee_mac::ParentMacDriver;
-use zigbee_plug_controller::{MainLoopState, NetworkStatus, StartUp, StorageError};
+use zigbee_plug_controller::{MainLoopState, NetworkStatus, StartUp, StorageError, Stored};
 use zigbee_plug_core::{ElectricalSample, Fault};
 use zigbee_plug_profile::ZigbeePlug;
 #[cfg(feature = "router")]
@@ -19,6 +19,7 @@ use zigbee_runtime::role::Router;
 use zigbee_runtime::security_store::SecurityStateStore;
 
 use crate::capabilities::{LocalControl, PlugClock};
+use crate::journal::SpareSector;
 use crate::meter::MeterService;
 use crate::status::PlugStatus;
 
@@ -80,14 +81,16 @@ trait PlugNetworkFrontend {
     fn initialize_frontend(&mut self) -> impl Future<Output = Result<(), RouterAppError>> + '_;
     fn step_frontend(&mut self) -> impl Future<Output = Result<StepEvents, RouterAppError>> + '_;
     async fn urgent_factory_reset_frontend(&mut self) -> Result<(), RouterAppError>;
+    /// See [`SpareSector::prepare`].
+    fn prepare_journals(&mut self);
 }
 
 #[cfg(feature = "router")]
 impl<'a, M, S, C, L, Sv, D, A> PlugNetworkFrontend for PlugParent<'a, M, S, C, L, Sv, D, A>
 where
     M: ParentMacDriver,
-    S: SecurityStateStore,
-    C: ChildTableStore,
+    S: SecurityStateStore + SpareSector,
+    C: ChildTableStore + SpareSector,
     L: LocalControl,
     Sv: Supervisor,
     D: Diagnostics,
@@ -126,12 +129,17 @@ where
             self.urgent_factory_reset_and_recommission().await
         }
     }
+
+    fn prepare_journals(&mut self) {
+        self.node_mut().device_and_security_store_mut().1.prepare();
+        self.children_mut().store_mut().prepare();
+    }
 }
 
 impl<'a, M, S, L, Sv, D> PlugNetworkFrontend for PlugEndDevice<'a, M, S, L, Sv, D>
 where
     M: MacDriver,
-    S: SecurityStateStore,
+    S: SecurityStateStore + SpareSector,
     L: LocalControl,
     Sv: Supervisor,
     D: Diagnostics,
@@ -168,6 +176,10 @@ where
         } else {
             self.urgent_factory_reset_and_recommission().await
         }
+    }
+
+    fn prepare_journals(&mut self) {
+        self.node_mut().device_and_security_store_mut().1.prepare();
     }
 }
 
@@ -251,16 +263,26 @@ where
         }
     }
 
-    /// Store what changed. `at_once` before a step that must not run on an
-    /// older record.
+    /// Store what changed, and have erased sectors ready for what comes.
+    /// `at_once` before a step that must not run on an older record.
     fn store(&mut self, at_once: bool) -> Result<(), PlugRouterError> {
         let state = MainLoopState {
             start_up: StartUp::from_attribute(self.router.plug_mut().start_up()),
             energy_uwh: self.meter.total_energy_uwh(),
         };
-        self.router
-            .local_mut()
-            .with_control(|control, now_ms| control.store(now_ms, state, at_once))?;
+        let local = self.router.local_mut();
+        loop {
+            match local.with_control(|control, now_ms| control.store(now_ms, state, at_once))? {
+                Stored::Done => break,
+                Stored::MeterAnswers => {}
+                Stored::NoRoom if at_once => {
+                    local.with_control(|control, now_ms| control.make_room(now_ms, true))?;
+                }
+                Stored::NoRoom => break,
+            }
+        }
+        local.with_control(|control, now_ms| control.make_room(now_ms, false))?;
+        self.router.prepare_journals();
         Ok(())
     }
 
@@ -386,8 +408,8 @@ where
 pub struct PlugRouterApp<'a, M, S, C, L, Sv, D, Me, Cl, A = NoApsTables>
 where
     M: ParentMacDriver,
-    S: SecurityStateStore,
-    C: ChildTableStore,
+    S: SecurityStateStore + SpareSector,
+    C: ChildTableStore + SpareSector,
     L: LocalControl,
     Sv: Supervisor,
     D: Diagnostics,
@@ -402,8 +424,8 @@ where
 impl<'a, M, S, C, L, Sv, D, Me, Cl, A> PlugRouterApp<'a, M, S, C, L, Sv, D, Me, Cl, A>
 where
     M: ParentMacDriver,
-    S: SecurityStateStore,
-    C: ChildTableStore,
+    S: SecurityStateStore + SpareSector,
+    C: ChildTableStore + SpareSector,
     L: LocalControl,
     Sv: Supervisor,
     D: Diagnostics,
@@ -461,7 +483,7 @@ where
 pub struct AlwaysOnEndDevicePlugApp<'a, M, S, L, Sv, D, Me, Cl>
 where
     M: MacDriver,
-    S: SecurityStateStore,
+    S: SecurityStateStore + SpareSector,
     L: LocalControl,
     Sv: Supervisor,
     D: Diagnostics,
@@ -474,7 +496,7 @@ where
 impl<'a, M, S, L, Sv, D, Me, Cl> AlwaysOnEndDevicePlugApp<'a, M, S, L, Sv, D, Me, Cl>
 where
     M: MacDriver,
-    S: SecurityStateStore,
+    S: SecurityStateStore + SpareSector,
     L: LocalControl,
     Sv: Supervisor,
     D: Diagnostics,

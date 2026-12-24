@@ -9,6 +9,7 @@ use efr32mg21_brd4181a_plug::storage::StorageToken;
 use efr32s2_hal::flash::{Efr32s2Flash, FLASH_CAPACITY, FLASH_PAGE_SIZE, FlashError};
 use embedded_storage::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
 use static_cell::StaticCell;
+use zigbee_plug_controller::{Moments, Sectors};
 use zigbee_runtime::security_journal::SecurityStateJournal;
 
 pub const APPLICATION_FLASH_START: u32 = 0x0007_8000;
@@ -131,21 +132,26 @@ impl<Region> NorFlash for PartitionFlash<Region> {
     }
 }
 
-pub type SecurityStore = SecurityStateJournal<SecurityFlash, SECURITY_SECTOR_SIZE>;
+pub type SecurityStore<M> = SecurityStateJournal<Sectors<SecurityFlash, M>, SECURITY_SECTOR_SIZE>;
 
 /// The plug state's partition for `ControlService`, and the security journal.
 ///
 /// The control interrupt writes the plug state. If the main loop is using the
 /// flash at that moment, the borrow fails and the interrupt tries again.
-pub fn open_storage(
+/// `moments` tell the security journal when it may keep the interrupt waiting.
+pub fn open_storage<M: Moments>(
     token: StorageToken,
     cell: &'static FlashStorageCell,
-) -> (ApplicationFlash, SecurityStore) {
+    moments: M,
+) -> (ApplicationFlash, SecurityStore<M>) {
     let shared = cell.inner.init(RefCell::new(token.into_flash()));
     let application = PartitionFlash::new(shared, APPLICATION_FLASH_START, APPLICATION_FLASH_SIZE);
     let security = PartitionFlash::new(shared, SECURITY_FLASH_START, SECURITY_FLASH_SIZE);
-    let security =
-        SecurityStore::new_with_sector_size(security, SECURITY_SECTOR_A, SECURITY_SECTOR_B);
+    let security = SecurityStore::new_with_sector_size(
+        Sectors::new(security, moments),
+        SECURITY_SECTOR_A,
+        SECURITY_SECTOR_B,
+    );
     (application, security)
 }
 

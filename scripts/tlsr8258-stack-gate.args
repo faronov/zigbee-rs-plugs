@@ -39,8 +39,10 @@ bootstrap=^tlsr8258_plug::app::(build_device|build_profile|build_app)$=11264
 clean-restore=(RouterCore<.*>::activate_network|restore_steering_security_state|configure_restored_network|install_restored_network_security|finish_restored_security_state)=9984
 --chain-budget
 child-persist=(persist_children_if_dirty|clear_persisted_child_table|^<zigbee_runtime::child_store::ChildTableJournal<.*>::(store|write_record|clear|load|scan))=11264
+# The network stack's journals ask the control service before every write, from
+# deep inside a received frame. That sets the plug-state budget.
 --chain-budget
-plug-state=^<zigbee_plug_controller::(state_log::StateLog|service::ControlService)<=5632
+plug-state=^<zigbee_plug_controller::(state_log::StateLog|service::ControlService)<=10496
 --chain-budget
 security-replay-cache=^<zigbee_runtime::security_journal::SecurityStateJournal<=11008
 --chain-budget
@@ -77,6 +79,8 @@ factory-reset-leave=(factory_reset|nlme_leave|handle_mgmt_leave_req|complete_pen
 ^<zigbee_runtime::ZigbeeDevice<\.\.>>::send_due_reports::\{closure#0\}$
 --allow-unresolved
 ^<zigbee_runtime::security_journal::SecurityStateJournal<\.\.> as zigbee_runtime::security_store::SecurityStateStore>::(retain|visit)_replay_counters$
+--allow-unresolved
+^<plug_router_app::journal::Prepared<\.\.> as zigbee_runtime::security_store::SecurityStateStore>::(retain|visit)_replay_counters$
 --allow-unresolved
 ^<zigbee_runtime::zcl_dispatch::LocalZclCtx<\.\.>>::(apply_configure_reporting|dispatch|reset_zcl_to_factory_defaults)$
 --allow-unresolved

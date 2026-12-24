@@ -5,13 +5,14 @@ use core::future::Future;
 use core::task::{Context, Poll, Waker};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::rc::Rc;
 
 use common::{Flash, GOOD, Nor, OVERLOAD, PowerCut};
 use embedded_storage::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
 use plug_router_app::{
     AlwaysOnEndDevicePlugApp, LocalControl, MeterService, PlugClock, PlugRouterApp,
-    PlugRouterError, PlugStatus, network_status_for_router,
+    PlugRouterError, PlugStatus, SpareSector, network_status_for_router,
 };
 use router_app::{
     AlwaysOnEndDeviceApp, DiagnosticEvent, Diagnostics, NoDiagnostics, NoSupervisor, NodeArchetype,
@@ -27,7 +28,7 @@ use zigbee_nwk::frames::{NwkFrameControl, NwkFrameType, NwkHeader};
 use zigbee_nwk::security::{NwkSecurity, NwkSecurityHeader};
 use zigbee_plug_controller::{
     ControlService, MainLoopState, NetworkStatus, Outputs, PlugState, StartUp, StateLog,
-    StorageError, StoredRelay,
+    StorageError, Stored, StoredRelay,
 };
 use zigbee_plug_core::{
     ElectricalSample, Fault, ProtectionConfig, Reading, RetainedMark, StartupCause,
@@ -189,6 +190,10 @@ struct World {
     now_ms: u32,
     reading: Option<Reading>,
     pressed: bool,
+    /// Uses of the control service so far, and those that find the meter
+    /// answering.
+    uses: u32,
+    meter_answers: Range<u32>,
     outputs: Outputs,
     diagnostics: Vec<DiagnosticEvent>,
 }
@@ -218,6 +223,8 @@ impl Shared {
             now_ms: 0,
             reading: Some(GOOD),
             pressed: false,
+            uses: 0,
+            meter_answers: 0..0,
             outputs: Outputs {
                 relay_on: false,
                 led_on: false,
@@ -332,6 +339,10 @@ impl LocalControl for Shared {
 
     fn with_control<R>(&mut self, f: impl FnOnce(&mut ControlService<StateFlash>, u32) -> R) -> R {
         let world = &mut *self.world.borrow_mut();
+        world
+            .control
+            .note_meter(world.meter_answers.contains(&world.uses));
+        world.uses += 1;
         let result = f(&mut world.control, world.now_ms);
         if world.outputs.relay_on && !world.control.guard().relay_on() {
             world.outputs.relay_on = false;
@@ -409,6 +420,12 @@ impl RecordingChildStore {
     }
 }
 
+impl SpareSector for RecordingChildStore {
+    fn prepare(&mut self) {
+        self.order.log("prepare-children");
+    }
+}
+
 impl ChildTableStore for RecordingChildStore {
     fn load(&mut self) -> Result<Option<PersistentChildTable>, ChildStoreError> {
         self.loads = self.loads.wrapping_add(1);
@@ -442,6 +459,12 @@ impl OrderedPlugSecurityStore {
         let mut store = Self::new(order);
         store.inner.store(&commissioned_state()).unwrap();
         store
+    }
+}
+
+impl SpareSector for OrderedPlugSecurityStore {
+    fn prepare(&mut self) {
+        self.order.log("prepare-security");
     }
 }
 
@@ -656,8 +679,8 @@ fn start<'a, S, C>(
     world: &Shared,
 ) -> TestApp<'a, S, C>
 where
-    S: SecurityStateStore,
-    C: ChildTableStore,
+    S: SecurityStateStore + SpareSector,
+    C: ChildTableStore + SpareSector,
 {
     let parent = ParentRouterApp::new(
         ZigbeeNode::new(device, security, profile),
@@ -688,12 +711,17 @@ macro_rules! joined_plug {
     };
 }
 
-fn attribute_on<S: SecurityStateStore, C: ChildTableStore>(app: &TestApp<'_, S, C>) -> bool {
+fn attribute_on<S: SecurityStateStore + SpareSector, C: ChildTableStore + SpareSector>(
+    app: &TestApp<'_, S, C>,
+) -> bool {
     app.router().node().profile().component().is_on()
 }
 
 /// Run both loops until every ordinary change is stored.
-fn settle<S: SecurityStateStore, C: ChildTableStore>(app: &mut TestApp<'_, S, C>, world: &Shared) {
+fn settle<S: SecurityStateStore + SpareSector, C: ChildTableStore + SpareSector>(
+    app: &mut TestApp<'_, S, C>,
+    world: &Shared,
+) {
     for _ in 0..22 {
         world.run(1_000);
         block_on(app.step()).unwrap();
@@ -701,7 +729,10 @@ fn settle<S: SecurityStateStore, C: ChildTableStore>(app: &mut TestApp<'_, S, C>
 }
 
 /// A command from the network, as the ZCL dispatcher leaves it.
-fn command<S: SecurityStateStore, C: ChildTableStore>(app: &mut TestApp<'_, S, C>, on: bool) {
+fn command<S: SecurityStateStore + SpareSector, C: ChildTableStore + SpareSector>(
+    app: &mut TestApp<'_, S, C>,
+    on: bool,
+) {
     app.router_mut()
         .node_mut()
         .profile_mut()
@@ -709,7 +740,7 @@ fn command<S: SecurityStateStore, C: ChildTableStore>(app: &mut TestApp<'_, S, C
         .local_set_on(on);
 }
 
-fn deliver<S: SecurityStateStore, C: ChildTableStore>(
+fn deliver<S: SecurityStateStore + SpareSector, C: ChildTableStore + SpareSector>(
     app: &mut TestApp<'_, S, C>,
     frame: MacFrame,
 ) {
@@ -725,7 +756,7 @@ fn deliver<S: SecurityStateStore, C: ChildTableStore>(
 }
 
 /// Deliver one frame and handle it.
-fn receive<S: SecurityStateStore, C: ChildTableStore>(
+fn receive<S: SecurityStateStore + SpareSector, C: ChildTableStore + SpareSector>(
     app: &mut TestApp<'_, S, C>,
     frame: MacFrame,
 ) {
@@ -735,7 +766,9 @@ fn receive<S: SecurityStateStore, C: ChildTableStore>(
     mac.set_rx_delay_us(u32::MAX);
 }
 
-fn wait_for_join_retry<S: SecurityStateStore, C: ChildTableStore>(app: &mut TestApp<'_, S, C>) {
+fn wait_for_join_retry<S: SecurityStateStore + SpareSector, C: ChildTableStore + SpareSector>(
+    app: &mut TestApp<'_, S, C>,
+) {
     let mac = app.router_mut().node_mut().device_mut().mac_mut();
     block_on(mac.delay_micros(POLICY.join_retry_max_ms * 1_000));
 }
@@ -984,7 +1017,7 @@ fn a_start_up_off_is_stored_before_the_next_network_step() {
             start_up: StartUp::Previous,
             energy_uwh: 0,
         };
-        control.store(now_ms, state, true).unwrap();
+        assert_eq!(control.store(now_ms, state, true), Ok(Stored::Done));
     });
     receive(&mut app, write_on_off_attribute(0x4003, 0x00));
     assert_eq!(world.stored().start_up, StartUp::Off);
@@ -992,6 +1025,61 @@ fn a_start_up_off_is_stored_before_the_next_network_step() {
     for next in [world.power_cycle(), world.watchdog_reset()] {
         next.run(5_000);
         assert!(!next.relay_on());
+    }
+}
+
+/// Every pass has erased sectors ready for the plug state and both journals.
+#[test]
+fn every_pass_prepares_the_next_sectors() {
+    joined_plug!(app, world);
+    settle(&mut app, &world);
+    // Fill the sector in use; the next record takes the prepared one.
+    let erases = world.flash.content().erases;
+    let mut local = world.clone();
+    for energy_uwh in 1..=128 {
+        let state = MainLoopState {
+            start_up: StartUp::Previous,
+            energy_uwh,
+        };
+        let stored = local.with_control(|control, now_ms| control.store(now_ms, state, true));
+        assert_eq!(stored, Ok(Stored::Done));
+    }
+    assert_eq!(world.flash.content().erases, erases, "no erase in a store");
+    world.order.borrow_mut().clear();
+    block_on(app.step()).unwrap();
+    assert_eq!(world.flash.content().erases, erases + 1);
+    assert!(world.happened("prepare-security") && world.happened("prepare-children"));
+}
+
+/// A factory reset stores its record first, also if both sectors are full and the
+/// meter begins to answer at any moment of that pass.
+#[test]
+fn a_factory_reset_waits_for_its_record() {
+    for skip in 0..16 {
+        joined_plug!(app, world);
+        settle(&mut app, &world);
+        let mut local = world.clone();
+        let mut energy_uwh = 1;
+        while local.with_control(|control, now_ms| {
+            let state = MainLoopState {
+                start_up: StartUp::On,
+                energy_uwh,
+            };
+            control.store(now_ms, state, true)
+        }) == Ok(Stored::Done)
+        {
+            energy_uwh += 1;
+        }
+        app.meter_mut().total_energy_uwh = 4_321;
+        world.press(4_100);
+        let first = world.world.borrow().uses + skip;
+        world.world.borrow_mut().meter_answers = first..first + 9;
+        world.order.borrow_mut().clear();
+        assert!(block_on(app.step()).unwrap().factory_reset);
+        assert!(world.position("stored") < world.position("security-reset"));
+        let stored = world.stored();
+        assert_eq!(stored.start_up, StartUp::Previous, "{skip}");
+        assert_eq!(stored.energy_uwh, 4_321);
     }
 }
 

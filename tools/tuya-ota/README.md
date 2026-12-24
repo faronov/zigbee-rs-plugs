@@ -69,15 +69,17 @@ pin configuration of the plug, at 3.3 V.
 
 | Test | This loader | Two earlier versions |
 |---|---|---|
-| Complete runs over the air, through the stock OTA client | 1 | 5 |
+| Complete runs over the air, through the stock OTA client | 2 | 5 |
 | Stops with the reset pin while the loader worked: stock came back every time | 26 | 88 |
+| Real power cuts: during the download, blinking, erasing twice, copying twice, and a cold start after a run | 7 | - |
 | Stops in the bootloader's own windows: plug lost, as simulated, restored over SWire from the backup | - | 3 |
 
 In each complete run the loader started within 2 s after the download, and stock was
 back about 35 s later, in the same network without pairing. The flash was equal to
 the simulation, byte for byte; stock only added to its own records. After every stop
-of this loader (the last came just after it had finished) the bootloader, the pin configuration, the credentials, the calibration
-and the address were unchanged, and stock had locked the flash again.
+and every power cut of this loader (the last stop came just after it had finished) the
+bootloader, the pin configuration, the credentials, the calibration and the address were
+unchanged, and stock had locked the flash again.
 
 The earlier versions were replaced after a review, not because a rehearsal failed: they
 would have refused one maker's flash (Zbit), one half-written form of their order would
@@ -88,10 +90,10 @@ one of them the erase of the order. If each bit is random by itself, at most abo
 10,000 of such cuts leave something that the bootloader takes for an order, and then the
 plug is lost. This cannot be avoided, and stock's own updates have it too.
 
-**Not proven:** real power cuts and a cold start without power: the resets kept the
-flash supplied. No stop left a half-written order. Also not: a supply that sags, flash of
-another maker than GigaDevice, and a plug with its own power supply, relay, meter and
-button.
+**Not proven:** a power cut while the loader writes its order (0.2 s) or in the
+bootloader's own windows. No stop left a half-written order. Also not: a supply that
+sags, flash of another maker than GigaDevice, and a plug with its own power supply,
+relay, meter and button.
 
 ## Use
 

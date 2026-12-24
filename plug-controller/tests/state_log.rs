@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Flash, Glitch, Nor, SECTOR};
-use zigbee_plug_controller::{PlugState, StartUp, StateLog, StoredRelay};
+use zigbee_plug_controller::{PlugState, StartUp, StateLog, StorageError, StoredRelay};
 use zigbee_plug_core::Fault;
 
 const SLOTS: u64 = (SECTOR / 32) as u64;
@@ -26,9 +26,19 @@ fn open(nor: Nor) -> (StateLog<Flash>, Flash) {
 fn stored(last: u64) -> Nor {
     let (mut log, flash) = open(Nor::new());
     for energy in 1..=last {
-        log.store(state(energy)).unwrap();
+        store(&mut log, state(energy)).unwrap();
     }
     flash.content()
+}
+
+/// Store as the plug does: with room made at a good time before.
+fn store(log: &mut StateLog<Flash>, state: PlugState) -> Result<(), StorageError> {
+    if log.store(state)? {
+        return Ok(());
+    }
+    log.make_room()?;
+    assert!(log.store(state)?);
+    Ok(())
 }
 
 fn found_in(nor: Nor) -> PlugState {
@@ -61,7 +71,7 @@ fn a_new_plug_is_off_and_every_field_comes_back() {
         },
     ] {
         let (mut log, flash) = open(Nor::new());
-        log.store(full).unwrap();
+        store(&mut log, full).unwrap();
         assert_eq!(found_in(flash.content()), full);
     }
 }
@@ -82,12 +92,12 @@ fn a_power_cut_during_a_store_keeps_the_old_state_or_the_new_one() {
         for steps in 0.. {
             let (mut log, flash) = open(start.clone());
             flash.cut_after(steps);
-            let done = log.store(state(last + 1)).is_ok();
+            let done = store(&mut log, state(last + 1)).is_ok();
             let found = found_in(flash.content());
             assert!(found == state(last) || found == state(last + 1), "{steps}");
 
             let (mut log, flash) = open(flash.content());
-            log.store(state(77)).unwrap();
+            store(&mut log, state(77)).unwrap();
             assert_eq!(found_in(flash.content()), state(77));
             if done {
                 break;
@@ -106,13 +116,15 @@ fn a_withdrawal_survives_every_cut_of_itself_and_of_the_next_store() {
             let (mut log, flash) = open(start.clone());
             flash.cut_after(steps);
             let done = log.inhibit(Fault::MeterSilent).is_ok()
-                && log
-                    .store(PlugState {
+                && store(
+                    &mut log,
+                    PlugState {
                         relay: StoredRelay::Open,
                         fault: Some(Fault::MeterSilent),
                         ..state(last)
-                    })
-                    .is_ok();
+                    },
+                )
+                .is_ok();
             let found = found_in(flash.content());
             if steps == 0 {
                 assert_eq!(found, state(last));
@@ -150,7 +162,7 @@ fn a_withdrawal_reaches_the_record_that_the_next_start_reads() {
                 for fault in [None, Some(Fault::MeterSilent)] {
                     let (mut log, flash) = open(start.clone());
                     flash.go_wrong(glitch, skip, count);
-                    let _ = log.store(state(last + 1));
+                    let _ = store(&mut log, state(last + 1));
                     let mut withdraw = || match fault {
                         Some(fault) => log.inhibit(fault),
                         None => log.withdraw_relay(),
@@ -163,7 +175,7 @@ fn a_withdrawal_reaches_the_record_that_the_next_start_reads() {
 
                     // Records still work, and no older one comes back.
                     flash.recover();
-                    log.store(state(77)).unwrap();
+                    store(&mut log, state(77)).unwrap();
                     assert_eq!(found_in(flash.content()), state(77));
                 }
             }
@@ -190,7 +202,7 @@ fn a_lost_newest_record_is_a_fault_and_never_an_older_state() {
                     relay: StoredRelay::Open,
                     ..*log.state()
                 };
-                let done = log.store(recovered).is_ok();
+                let done = store(&mut log, recovered).is_ok();
                 assert_eq!(found_in(flash.content()).fault, Some(Fault::Storage));
                 if done {
                     break;

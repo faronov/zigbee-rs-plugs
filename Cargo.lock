@@ -266,6 +266,7 @@ dependencies = [
  "zigbee-crypto",
  "zigbee-mac",
  "zigbee-nwk",
+ "zigbee-plug-controller",
  "zigbee-plug-core",
  "zigbee-plug-profile",
  "zigbee-runtime",
@@ -618,6 +619,7 @@ dependencies = [
  "tlsr8258-legacy-bl0937",
  "tlsr8258-ts011f-bl0942",
  "tlsr8258-zbeacon-ts011f-bl0937",
+ "zigbee-plug-controller",
  "zigbee-plug-hardware",
  "zigbee-runtime",
 ]

@@ -91,6 +91,7 @@ another press or command. The setting is `StartUpOnOff`; without a mention it is
 | Meter silent for 10 s | opens, fault |
 | Meter contradicts itself three times in a row | opens, fault |
 | Meter confirmed as broken | opens, fault |
+| The network needs a flash erase, and no reading is in order for 30 s | opens, fault |
 | On, but the flash cannot be written | stays open, fault |
 | On after a fault, before the button was pressed | stays open, fault |
 | On for a limited time ends while the main loop hangs | opens |
@@ -134,6 +135,21 @@ Every "closes" needs three readings in a row inside the limits, the last not
 older than three seconds. A lost answer starts the row again. After a restart
 the plug waits for them for up to 10 minutes, so a grid that returns weak does
 not leave a freezer off for good; a command waits 10 s.
+
+### What else protects the load
+
+These images trip 5 s after the current or the power exceeds its limit. No
+overload cut-off was found in the hardware of these plugs. A 16 A breaker
+of type B or C (IEC 60898-1) trips much later, or not at all:
+
+| Current | 16 A breaker |
+|---|---|
+| up to 18 A (1.13 times) | may never trip |
+| 23 A (1.45 times) | within one hour |
+| 41 A (2.55 times) | within 1 to 60 s |
+| short circuit | within 0.1 s; this firmware is far too slow for it |
+
+So **between 16 and 23 A the software is the main protection.**
 
 **Closing uses up the permission to close again.** The stored state stops
 allowing a restart before the contact closes, and allows one again after 10 s of
@@ -223,9 +239,13 @@ Relay state, fault, watchdog resets, setting and energy are one checksummed
 - **The main loop records.** "Closed" is stored only after the relay was closed
   for 10 s without any trouble. A change that allows a restart to close the relay
   comes at least 10 s after the last record. Faults, and changes that forbid it,
-  do not wait. Energy is stored once a minute.
+  do not wait.
+- **Energy is a mark for every 10 Wh.** A record holds the exact value; after it,
+  each mark clears one bit. A power cut costs at most 10 Wh. The exact value is
+  stored again whenever the relay has opened. No restart is planned by this
+  firmware, so none needs it.
 - **What the flash holds decides.** Every write is read back. If that fails, the
-  next attempt reads first: a word is never programmed twice, and a record that
+  next attempt reads first: a word of a record is never programmed twice, and a record that
   could not be verified is withdrawn too if it turns out to be whole.
 - **A lost record is a fault.** Each record marks its predecessor as replaced. If
   the newest one becomes unreadable, the plug does not go back to an older one.
@@ -247,6 +267,52 @@ flag must be set, and two scratch registers that only a power cycle clears must
 hold the exact mark that the interrupt keeps there while the relay is closed and
 nothing is wrong. The interrupt reads that mark back after every change; a
 register that does not take it is a fault.
+
+## Flash and the control interrupt
+
+While the flash is programmed or erased, nothing else runs, also not the
+interrupt. The slowest supported parts need 6 ms for a page, plus 1 ms for the look
+at the supply, and up to 0.8 s for a sector (45 ms typical). So the main loop asks
+the control service first (`ControlService::allows`), for the plug state and for
+the journals of the network stack alike.
+
+- **A page waits while the meter answers**, at most 0.2 s. The UART holds
+  eight bytes, 16.7 ms; an interrupt that comes 7 ms late would find some lost.
+  Only withdrawals do not wait. Those of the interrupt start right after it has
+  emptied the UART. One that the main loop causes may cost that reading; the relay
+  is open then.
+- **A sector is erased ahead of time, with the relay open.** Both journals and the
+  plug state change between two sectors. The one that is needed next is erased long
+  before: for the plug state at every start, for a journal after its first write.
+- **With the relay closed, only when it is needed:** once the sector in use is three
+  quarters full, and then within 0.1 s after a reading in which nothing was wrong
+  and the current was at most half of the limit. The next request is due 0.7 s
+  later or more, so the plug misses no reading. The button and a trip that is due wait
+  up to 0.8 s; a trip is never due then, see the next point.
+- **Never while a limit is exceeded, a reading is odd or a trip is not stored
+  yet.** If the network stack cannot go on without the erase, because its frame
+  counters have run out, it waits. After 15 s any current inside the limits
+  is good enough. After 30 s the relay opens with a storage fault, and then
+  the sector is erased.
+- **Nothing is reported as stored before it is.** A store waits, or fails.
+
+What the prepared sectors are good for if the relay never opens:
+
+| Journal | Until the next erase |
+|---|---|
+| frame counters | 16,000 own frames per sector: about 4 h for a busy router, 2 days for a quiet one (estimated) |
+| children | 8 changes of the child table |
+| plug state | 284 kWh per sector |
+
+At more than half of the limit the plug state is not erased at all. After 560 kWh,
+12 days at 1,840 W or 6 days at 3,680 W, the energy is only counted in RAM until the
+relay opens or the load falls; a power cut then loses it. A new "off" setting is still
+obeyed at the next start, but shows its old value. Everything that keeps the relay
+open is still stored, because that needs no new record.
+
+One harvest of random numbers, 50 ms at every start and after every 256 keys
+or nonces, uses the ADC. A trip that has to be stored in the same moment on a flash
+that needs the look at the supply waits for it.
 
 ## Watchdog
 
@@ -303,7 +369,10 @@ load. Simulate the meter:
 2. **Watchdog reset and marks.** The watchdog flag (`0x72` bit 0) is set after a
    watchdog reset only. The scratch registers survive that reset and are zero
    after a power cycle, also after a short one.
-3. **Flash interruption.** Cut the power during a trip, a record, the 4 s before a
+3. **Flash times.** Measure a page and a sector erase, warm and cold. Clear the
+   eight bits of one byte one after the other, 28 bytes in a row, and read them back
+   later: the energy marks rely on that.
+   Then **flash interruption.** Cut the power during a trip, a record, the 4 s before a
    restart and a sector erase, many times, and compare each next start with the
    table. Do it again at the lowest supply voltage the chip runs at.
 4. **Interrupt latency and radio.** Measure the interrupt's run time with and

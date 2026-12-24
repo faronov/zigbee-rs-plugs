@@ -115,6 +115,8 @@ pub struct SafetyGuard {
     implausible_readings: u8,
     /// The last reading was suspect.
     suspect: bool,
+    /// The last reading was at most half of the allowed current.
+    low_load: bool,
     /// Last moment that was not healthy.
     trouble_ms: u32,
     closed_ms: u32,
@@ -134,6 +136,7 @@ impl SafetyGuard {
             safe_readings: 0,
             implausible_readings: 0,
             suspect: false,
+            low_load: false,
             trouble_ms: now_ms,
             closed_ms: now_ms,
         }
@@ -191,6 +194,17 @@ impl SafetyGuard {
         self.relay_on && self.healthy_now(now_ms)
     }
 
+    /// The relay is closed, everything [is clean](Self::is_clean), and the last
+    /// reading is at most `age_ms` old: the next one is still far away.
+    pub const fn has_just_read(&self, now_ms: u32, age_ms: u32) -> bool {
+        self.is_clean(now_ms) && now_ms.wrapping_sub(self.last_reading_ms) <= age_ms
+    }
+
+    /// The last reading shows at most half of the allowed current.
+    pub const fn is_load_low(&self) -> bool {
+        self.low_load
+    }
+
     /// How long the meter has worked without a violation, a fault or a suspect
     /// reading.
     pub const fn healthy_ms(&self, now_ms: u32) -> u32 {
@@ -215,6 +229,7 @@ impl SafetyGuard {
         self.last_reading_ms = now_ms;
         self.implausible_readings = 0;
         self.suspect = reading.suspect;
+        self.low_load = reading.current_ma <= self.config.max_current_ma >> 1;
         let Some(fault) = self.config.violation(reading) else {
             self.safe_readings = if reading.suspect {
                 0

@@ -10,6 +10,7 @@
 
 use embedded_storage::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
 use tlsr8258_hal::flash::{FlashError, FlashRegion};
+use zigbee_plug_controller::{Moments, Sectors};
 use zigbee_plug_hardware::FlashLayout;
 use zigbee_runtime::child_store::{CHILD_JOURNAL_SECTOR_SIZE, ChildTableJournal};
 use zigbee_runtime::security_journal::{SECURITY_JOURNAL_SECTOR_SIZE, SecurityStateJournal};
@@ -108,15 +109,20 @@ impl<P> NorFlash for PartitionFlash<P> {
 }
 
 /// Durable Zigbee child-table journal.
-pub type ChildStore = ChildTableJournal<PartitionFlash<ChildTablePartition>>;
+pub type ChildStore<M> = ChildTableJournal<Sectors<PartitionFlash<ChildTablePartition>, M>>;
 /// The plug state, written by the control interrupt and the main loop.
 pub type PlugStateFlash = PartitionFlash<AppNvPartition>;
 /// Zigbee security-counter journal store.
-pub type SecurityStore = SecurityStateJournal<PartitionFlash<SecurityPartition>>;
+pub type SecurityStore<M> = SecurityStateJournal<Sectors<PartitionFlash<SecurityPartition>, M>>;
 
 /// Build the durable child-table journal over `layout`'s partition.
-pub fn child_table_store(token: ChildTablePartition, layout: FlashLayout) -> ChildStore {
-    ChildTableJournal::new(PartitionFlash::new(token, layout), SECTOR_A, SECTOR_B)
+pub fn child_table_store<M: Moments>(
+    token: ChildTablePartition,
+    layout: FlashLayout,
+    moments: M,
+) -> ChildStore<M> {
+    let sectors = Sectors::new(PartitionFlash::new(token, layout), moments);
+    ChildTableJournal::new(sectors, SECTOR_A, SECTOR_B)
 }
 
 /// The plug state's partition in `layout`.
@@ -125,6 +131,11 @@ pub fn plug_state(token: AppNvPartition, layout: FlashLayout) -> PlugStateFlash 
 }
 
 /// Build the Zigbee security-counter journal over `layout`'s partition.
-pub fn security_store(token: SecurityPartition, layout: FlashLayout) -> SecurityStore {
-    SecurityStateJournal::new(PartitionFlash::new(token, layout), SECTOR_A, SECTOR_B)
+pub fn security_store<M: Moments>(
+    token: SecurityPartition,
+    layout: FlashLayout,
+    moments: M,
+) -> SecurityStore<M> {
+    let sectors = Sectors::new(PartitionFlash::new(token, layout), moments);
+    SecurityStateJournal::new(sectors, SECTOR_A, SECTOR_B)
 }

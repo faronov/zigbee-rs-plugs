@@ -428,6 +428,7 @@ dependencies = [
  "static_cell",
  "zigbee-aps",
  "zigbee-crypto",
+ "zigbee-plug-controller",
  "zigbee-plug-core",
  "zigbee-plug-profile",
  "zigbee-runtime",

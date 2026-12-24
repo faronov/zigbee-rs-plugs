@@ -14,6 +14,9 @@ pub trait LocalControl {
     /// If the service wants the relay open afterwards, the platform opens it
     /// and calls [`ControlService::secure`] before returning. A closed relay
     /// may wait for the next interrupt.
+    ///
+    /// The interrupt itself calls [`ControlService::note_meter`] whenever a
+    /// request to the meter goes out or its answer is in.
     fn with_control<R>(&mut self, f: impl FnOnce(&mut ControlService<Self::Flash>, u32) -> R) -> R;
 }
 

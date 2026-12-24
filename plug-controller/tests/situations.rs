@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use zigbee_plug_controller::{HEALTHY_RUNNING_MS, StartUp};
+use zigbee_plug_controller::{FlashWork, HEALTHY_RUNNING_MS, StartUp};
 use zigbee_plug_core::{Fault, Reading, RetainedMark};
 
 const CLOSES: &str = "closes";
@@ -107,8 +107,7 @@ fn closes_and_fails_after(remains: &Remains, closed_ms: u32) -> &'static str {
 /// Right after an energy record, a hub sets "off". The main loop comes round
 /// once more and never again.
 fn set_off_and_hang(plug: &mut Plug) {
-    let state = plug.main_state;
-    plug.service.store(plug.now_ms, state, true).unwrap();
+    assert!(plug.store_now());
     plug.run(1_000);
     plug.set_start_up(StartUp::Off);
     plug.main_pass();
@@ -149,6 +148,22 @@ const CASES: &[Case] = &[
         plug.run(1_000);
         while_running(&plug)
     }),
+    (
+        "The network needs a flash erase, and no reading is in order for 30 s",
+        || {
+            let mut plug = Plug::on_for(LONG);
+            plug.meter = Meter::Reads(Reading {
+                suspect: true,
+                ..GOOD
+            });
+            plug.run(1_000);
+            for _ in 0..3_010 {
+                plug.interrupt();
+                let _ = plug.service.allows(plug.now_ms, FlashWork::EraseNow);
+            }
+            while_running(&plug)
+        },
+    ),
     ("On, but the flash cannot be written", || {
         let mut plug = Remains::new_plug().start();
         plug.main_loop = false;
@@ -344,9 +359,8 @@ const CASES: &[Case] = &[
             power_fails_after(|plug| {
                 plug.flash.go_wrong(Glitch::Refused, 0, usize::MAX);
                 let _ = plug.command(false);
-                let state = plug.main_state;
                 // The app ends with this error.
-                assert!(plug.service.store(plug.now_ms, state, true).is_err());
+                assert!(!plug.store_now());
                 plug.flash.go_wrong(Glitch::Refused, 0, 1_000);
                 plug.crash();
             })
@@ -550,8 +564,7 @@ fn only_a_cut_before_the_first_bit_of_a_trip_allows_a_reclosing() {
         for stores in [0, 122, 123, 124, 125, 126, 127] {
             let mut before = Plug::on_for(LONG);
             for _ in 0..stores {
-                let state = before.main_state;
-                before.service.store(before.now_ms, state, true).unwrap();
+                assert!(before.store_now());
             }
             let start = before.power_cut();
             for steps in 0.. {
@@ -666,11 +679,10 @@ fn an_off_holds_after_any_passing_flash_error() {
             for count in [1, 2, 5, 200] {
                 let mut plug = Plug::on_for(LONG);
                 plug.flash.go_wrong(glitch, skip, count);
-                let state = plug.main_state;
                 // A record is due just before, during or after the Off.
-                let mut alive = plug.service.store(plug.now_ms, state, true).is_ok();
+                let mut alive = plug.store_now();
                 let _ = plug.command(false);
-                alive &= plug.service.store(plug.now_ms, state, true).is_ok();
+                alive &= plug.store_now();
                 if alive {
                     plug.main_loop = false;
                     plug.run(3_000);

@@ -133,8 +133,8 @@ gates. They are build evidence, not release identifiers or hardware proof.
 
 | Product | Image | Headroom to `0x6C000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
 |---|---:|---:|---:|---:|---:|
-| `tz3000-w0qqde0g` | 307,616 B | 134,752 B | 3,268 B | 38,492 B | **1,380 B** |
-| `tz3000-gjnozsaz-1m` | 307,616 B | 134,752 B | 3,268 B | 38,492 B | **1,380 B** |
+| `tz3000-w0qqde0g` | 311,276 B | 131,092 B | 3,268 B | 38,532 B | **1,340 B** |
+| `tz3000-gjnozsaz-1m` | 311,276 B | 131,092 B | 3,268 B | 38,532 B | **1,340 B** |
 
 Static RAM counts from `0x840000` and includes the RAM code, the 2,304 B
 instruction cache, all long-lived objects and the radio DMA buffers. Above it
@@ -226,7 +226,7 @@ The linked-image gate proves that every product image contains:
 `scripts/tlsr8258-firmware.sh` also fails the build if the SRAM-resident flash
 routines call into flash, if less than 4 KiB separates static RAM from the
 stack guard, or if a statically analyzed call chain outgrows its budget. The
-worst chain is 13,768 B of the 20,480 B stack, and 548 B of the 1 KiB interrupt
+worst chain is 13,768 B of the 20,480 B stack, and 572 B of the 1 KiB interrupt
 stack, including the flash voltage guard. This is a static bound; no
 stack-paint measurement exists.
 

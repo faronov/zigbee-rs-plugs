@@ -16,6 +16,7 @@ router-app.workspace = true
 static_cell.workspace = true
 zigbee-aps.workspace = true
 zigbee-crypto.workspace = true
+zigbee-plug-controller.workspace = true
 zigbee-plug-core.workspace = true
 zigbee-plug-profile.workspace = true
 zigbee-runtime.workspace = true
