@@ -3,7 +3,7 @@
 //! Only its OTA and flash functions run. Everything they call beyond that, such
 //! as timers, the task queue and Zigbee, does nothing.
 
-use crate::chip::{Chip, RAM, Stop};
+use crate::chip::{Chip, RAM, Stop, Supply};
 use crate::file::{IMAGE_TYPE, MANUFACTURER, OVERHEAD, check_stock_image, image_length};
 use crate::flash::{Flash, SIZE};
 use crate::{APP, STAGING};
@@ -71,10 +71,10 @@ pub enum Life {
 
 /// Power up and let everything run: bootloader, then what it starts. Restarts
 /// are followed. `watch` sees the chip after each of them.
-pub fn live(flash: &mut Flash, seed: u32, supply_mv: u32, watch: &mut dyn FnMut(&Chip)) -> Life {
+pub fn live(flash: &mut Flash, seed: u32, supply: Supply, watch: &mut dyn FnMut(&Chip)) -> Life {
     for restart in 0..8 {
         let mut chip = Chip::new(flash, seed + restart);
-        chip.supply_mv = supply_mv;
+        chip.supply = supply;
         chip.power_up();
         let mut stop = chip.run(400_000_000, &|_| None);
         if stop == Stop::RestartInRam {

@@ -3,10 +3,9 @@
 
 use std::ops::Range;
 
+use crate::chip::good;
 use crate::flash::{Flash, Op};
 use crate::stock::{self, Life};
-
-const SUPPLY_MV: u32 = 3_300;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Place {
@@ -23,7 +22,7 @@ pub enum Place {
 pub fn course(start: &[u8]) -> Result<Flash, String> {
     let mut flash = Flash::new(start.to_vec());
     flash.history = Some(Vec::new());
-    match stock::live(&mut flash, 1, SUPPLY_MV, &mut |_| {}) {
+    match stock::live(&mut flash, 1, &good, &mut |_| {}) {
         Life::Stock => Ok(flash),
         life => Err(format!("stock does not come back: {life:?}")),
     }

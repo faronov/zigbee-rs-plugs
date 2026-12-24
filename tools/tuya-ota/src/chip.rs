@@ -50,6 +50,16 @@ impl From<PowerCut> for Stop {
 /// What a call to an address does instead of running the code there.
 pub type Hook<'a> = &'a dyn Fn(u32) -> Option<u32>;
 
+/// The supply in mV as the ADC sees it on PC5 while that pin is driven high:
+/// the lowest and the highest of a burst of samples. Asked once per burst, with
+/// the number of flash operations so far.
+pub type Supply<'a> = &'a dyn Fn(usize) -> [u32; 2];
+
+/// A supply that is always good.
+pub fn good(_: usize) -> [u32; 2] {
+    [3_300; 2]
+}
+
 pub struct Chip<'a> {
     pub flash: &'a mut Flash,
     pub ram: Vec<u8>,
@@ -67,8 +77,7 @@ pub struct Chip<'a> {
     write_enabled: bool,
     /// An address at which [`Chip::run`] ends.
     pub stop_at: Option<u32>,
-    /// The supply as the ADC sees it on PC5 while that pin is driven high.
-    pub supply_mv: u32,
+    pub supply: Supply<'a>,
     /// Clock ticks since the watchdog was fed.
     unfed: u64,
     /// Every change of a pin register: digital from `0x580`, or analog.
@@ -116,7 +125,7 @@ impl<'a> Chip<'a> {
         Self {
             flash,
             stop_at: None,
-            supply_mv: 3_300,
+            supply: &good,
             unfed: 0,
             pins: Vec::new(),
             ram: crate::file::dummy_image(RAM_SIZE, seed),
@@ -214,15 +223,16 @@ impl<'a> Chip<'a> {
     /// The ADC writes to the RAM: the supply if PC5 is driven high, else zero.
     fn sample(&mut self) {
         let driven = self.io[0x592] & 0x20 == 0 && self.io[0x593] & 0x20 != 0;
-        let code = if driven {
-            (self.supply_mv << 13) / (8 * 1_175)
+        let supply = if driven {
+            (self.supply)(self.flash.ops.len())
         } else {
-            0
+            [0; 2]
         };
         let start = usize::from(u16::from_le_bytes([self.io[0xB08], self.io[0xB09]]));
         let words = (usize::from(self.io[0xB0A]) + 1) * 4;
-        for word in self.ram[start..start + 4 * words].as_chunks_mut::<4>().0 {
-            word.copy_from_slice(&code.to_le_bytes());
+        let burst = self.ram[start..start + 4 * words].as_chunks_mut::<4>().0;
+        for (word, millivolt) in burst.iter_mut().zip(supply.into_iter().cycle()) {
+            *word = ((millivolt << 13) / (8 * 1_175)).to_le_bytes();
         }
     }
 

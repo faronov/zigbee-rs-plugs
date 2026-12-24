@@ -8,11 +8,14 @@
 //! 2. blinks the LED for [`BLINKS`] seconds, if the board is the known one;
 //! 3. copies the stock image back, verifies it, and restarts.
 //!
-//! When this runs, the stock firmware is already gone. Not writing means a dead
-//! plug, so a damaged stock image is the only reason not to try. What cannot be
-//! confirmed (the supply, the maker of the flash) must not stop it either: every
-//! write is compared, and whatever fails ends in a restart by the watchdog and
-//! another attempt. The power may fail at any moment: see [`Return`].
+//! When this runs, the stock firmware is already gone from its place, but its
+//! copy, the calibration and the address are not. So nothing is written unless
+//! the flash, the bootloader and the copy are the known ones and the supply is
+//! good, measured before every single write. Otherwise this image waits, in the
+//! RAM and without a restart: before the order to the bootloader a restart
+//! gains nothing, and after it the bootloader would copy, and that one looks
+//! neither at the supply nor at the result. The power may fail at any moment:
+//! see [`Return`].
 
 #![no_std]
 #![no_main]
@@ -21,7 +24,6 @@ mod flash;
 mod known;
 
 use tlsr8258_hal::adc::Adc;
-use tlsr8258_hal::flash::FlashGeometry;
 use tlsr8258_hal::gpio::Pin;
 use tlsr8258_hal::{clocks, gpio, mmio, timer, watchdog};
 use tlsr8258_rt as _;
@@ -35,9 +37,8 @@ const CLOCK_MHZ: u32 = timer::TICKS_PER_MS / 1_000;
 const SAFE_SUPPLY_MV: u16 = 2_800;
 /// The limit of the chip maker's SDK for flash that needs a steady supply.
 const STEADY_SUPPLY_MV: u16 = 500;
-/// How long this image waits for it, over its whole life. After that a wrong
-/// reading is more likely than a supply that stays low.
-const PATIENCE_MS: u32 = 30_000;
+/// Good samples in a row, 1 ms apart, after one that was not.
+const SETTLED: u32 = 50;
 const ATTEMPTS: u32 = 5;
 const RESET_CONTROL: u32 = mmio::REG_BASE + 0x6F;
 
@@ -54,32 +55,62 @@ fn restart() -> ! {
     give_up()
 }
 
+fn pause(ms: u32) {
+    for _ in 0..ms {
+        watchdog::feed();
+        timer::sleep_ticks(timer::ms(1));
+    }
+}
+
+/// Do nothing until the power goes. Everything is still there.
+fn hold() -> ! {
+    loop {
+        pause(1);
+    }
+}
+
 /// Flash writes, each after a look at the supply, as the stock firmware does
 /// it: on PC5, with the pin driven high.
 struct Writer {
-    adc: Option<Adc>,
+    adc: Adc,
     supply: Pin,
-    /// Milliseconds left to wait for the supply.
-    patience: u32,
 }
 
 impl Writer {
+    /// A reading that fails is no good supply.
     fn is_supplied(&mut self) -> bool {
-        self.adc.as_mut().is_some_and(|adc| {
-            let sample = adc.sample_pin_with_fluctuation_mv(&self.supply, true);
-            sample.is_ok_and(|(supply_mv, fluctuation_mv)| {
+        self.adc
+            .sample_pin_with_fluctuation_mv(&self.supply, true)
+            .is_ok_and(|(supply_mv, fluctuation_mv)| {
                 supply_mv >= SAFE_SUPPLY_MV && fluctuation_mv < STEADY_SUPPLY_MV
             })
-        })
     }
 
+    /// Returns only when the supply is good, however long that takes.
     fn ready(&mut self) {
         watchdog::feed();
-        while self.patience > 0 && !self.is_supplied() {
-            timer::sleep_ticks(timer::ms(1));
-            self.patience -= 1;
-            watchdog::feed();
+        if self.is_supplied() {
+            return;
         }
+        let mut good = 0;
+        while good < SETTLED {
+            pause(1);
+            good = if self.is_supplied() { good + 1 } else { 0 };
+        }
+    }
+
+    #[must_use]
+    fn unlock(&mut self) -> bool {
+        flash::is_unlocked() || {
+            self.ready();
+            flash::unlock_and_check()
+        }
+    }
+
+    #[must_use]
+    fn lock(&mut self) -> bool {
+        self.ready();
+        flash::lock_and_check()
     }
 
     #[must_use]
@@ -154,16 +185,18 @@ impl Return {
     }
 
     fn run(mut self) -> ! {
-        // The loader is still in the flash and starts again.
-        if !self.set_marker() {
-            give_up()
+        // Until the order is complete, the loader stays in its place.
+        if !(0..ATTEMPTS).any(|_| self.writer.unlock()) || !(0..ATTEMPTS).any(|_| self.set_marker())
+        {
+            hold()
         }
-        // From here on a restart leaves the copying to the bootloader, which
-        // does not compare. So try it here more than once.
-        if !(0..ATTEMPTS).any(|_| self.copy()) || !self.void_marker() {
-            give_up()
+        if (0..ATTEMPTS).any(|_| self.copy()) && (0..ATTEMPTS).any(|_| self.void_marker()) {
+            // If this fails, the stock firmware does it after its next write.
+            let _ = (0..ATTEMPTS).any(|_| self.writer.lock());
         }
-        flash::lock();
+        // Without a good copy the bootloader makes one more. It is the last
+        // chance, and it needs a good supply too.
+        self.writer.ready();
         restart()
     }
 }
@@ -193,8 +226,9 @@ pub unsafe extern "C" fn _rust_entry() -> ! {
     watchdog::feed();
     watchdog::start();
 
-    if !known::is_stock(known::STOCK_COPY) {
-        give_up()
+    // Only reads. Again and again, in case it is the reading that fails.
+    while !known::is_expected_flash() || !known::is_stock(known::STOCK_COPY) {
+        pause(1_000);
     }
     let Some(BoardResources {
         led,
@@ -203,18 +237,18 @@ pub unsafe extern "C" fn _rust_entry() -> ! {
         ..
     }) = BoardResources::take()
     else {
-        give_up()
+        hold()
+    };
+    let Ok(adc) = Adc::new(adc, known::GEOMETRY) else {
+        hold()
     };
     if known::is_expected_board() {
         blink(&led);
     }
-    let mut writer = Writer {
-        adc: Adc::new(adc, FlashGeometry::MiB1).ok(),
+    let writer = Writer {
+        adc,
         supply: flash_voltage_pin,
-        patience: PATIENCE_MS,
     };
-    writer.ready();
-    flash::unlock();
     Return { writer }.run()
 }
 

@@ -105,17 +105,21 @@ fn write_status(value: u8) {
     wait_until_written();
 }
 
-/// The stock firmware locks the flash while it runs and unlocks it for the
-/// bootloader, so normally there is nothing to do.
-pub fn unlock() {
-    let status = status();
-    if status & LOCKED != 0 {
-        write_status(status & !LOCKED);
-    }
+pub fn is_unlocked() -> bool {
+    status() & LOCKED == 0
 }
 
-/// Lock all of it again, as the stock firmware does. If that fails, the stock
-/// firmware does it itself after its next write.
-pub fn lock() {
+/// The stock firmware locks the flash while it runs and unlocks it for the
+/// bootloader, so normally there is nothing to do. Other bits stay.
+#[must_use]
+pub fn unlock_and_check() -> bool {
+    write_status(status() & !LOCKED);
+    is_unlocked()
+}
+
+/// Lock all of it. Stock locks somewhat less, and sets that at its next write.
+#[must_use]
+pub fn lock_and_check() -> bool {
     write_status(status() | LOCKED);
+    status() & LOCKED == LOCKED
 }

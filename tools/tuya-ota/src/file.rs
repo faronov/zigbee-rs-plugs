@@ -57,8 +57,8 @@ const STOCK: Known = Known {
     crc: 0x1F9B_AD74,
 };
 /// `firmware/tuya-return`, as rehearsed on a module, with the CRC mark.
-const LOADER_LENGTH: usize = 5_700;
-const LOADER_CRC: u32 = 0x3640_7048;
+const LOADER_LENGTH: usize = 5_620;
+const LOADER_CRC: u32 = 0x54DD_13B8;
 
 struct Known {
     length: usize,

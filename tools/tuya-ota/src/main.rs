@@ -8,7 +8,7 @@ use tuya_ota::flash::{self, Flash};
 use tuya_ota::place::{self, Place};
 use tuya_ota::{APP, MARKER, file, stock};
 
-/// The flash's write lock as stock sets it.
+/// The whole flash locked. Stock leaves the end open for its own records.
 const LOCKED: u8 = 0x1C;
 
 const USAGE: &str = "usage:

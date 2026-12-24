@@ -42,6 +42,17 @@ pub enum Torn {
     Reads([u8; 12]),
 }
 
+/// What a write lock that is neither off nor complete protects. This differs
+/// between makers, and an interrupted status write can leave any of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartLock {
+    All,
+    /// 64 KiB at the end, or 2, 4, 8 times that.
+    End,
+    /// The same at the start.
+    Start,
+}
+
 impl Torn {
     /// Bits of byte `index`, of `length`, that got as far as changing.
     fn done(self, index: usize, length: usize) -> u8 {
@@ -79,8 +90,13 @@ pub struct Flash {
     /// sector or page.
     pub history: Option<Vec<(usize, Vec<u8>)>>,
     /// First two bytes of the JEDEC ID: the maker, which differs from plug to
-    /// plug.
+    /// plug. Only the ID; the behaviour here is the same for all of them.
     pub maker: [u8; 2],
+    /// The third byte: the size, as a power of two.
+    pub capacity: u8,
+    pub part_lock: PartLock,
+    /// Status writes that are ignored before one works.
+    pub refused: usize,
     /// A page that ignores this many writes.
     pub failing: Option<(usize, usize)>,
 }
@@ -95,6 +111,9 @@ impl Flash {
             cut: None,
             history: None,
             maker: GIGADEVICE,
+            capacity: SIZE.ilog2() as u8,
+            part_lock: PartLock::All,
+            refused: 0,
             failing: None,
         }
     }
@@ -111,14 +130,22 @@ impl Flash {
     }
 
     pub fn jedec_id(&self) -> [u8; 3] {
-        [self.maker[0], self.maker[1], self.bytes.len().ilog2() as u8]
+        [self.maker[0], self.maker[1], self.capacity]
     }
 
     fn locked(&self, address: usize) -> bool {
         match self.status >> 2 & 7 {
             0 => false,
             6 => address < 0xC_0000,
-            _ => true,
+            7 => true,
+            part => {
+                let length = (0x1_0000 << (part - 1)).min(SIZE);
+                match self.part_lock {
+                    PartLock::All => true,
+                    PartLock::End => address >= SIZE - length,
+                    PartLock::Start => address < length,
+                }
+            }
         }
     }
 
@@ -182,8 +209,19 @@ impl Flash {
 
     pub fn write_status(&mut self, value: u8) -> Result<(), PowerCut> {
         let torn = self.step(Op::Status(value))?;
-        if torn != Some(Torn::NotStarted) {
-            self.status = value;
+        if self.refused > 0 {
+            self.refused -= 1;
+        } else {
+            // Its bits are cells like any other: some may have got through.
+            let done = match torn {
+                None => 0xFF,
+                Some(Torn::Half) => 0x0F,
+                Some(torn) => torn.done(0, 2),
+            };
+            self.status = match torn {
+                Some(Torn::Zeroed) => 0,
+                _ => self.status & !done | value & done,
+            };
         }
         self.record(0, 0);
         Self::end(torn)

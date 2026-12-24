@@ -1,10 +1,12 @@
 //! Where things are in the one plug this image is for: `_TZ3000_w0qqde0g` with
 //! 1 MiB of flash and stock firmware 1.0.14.
 
+use tlsr8258_hal::flash::{FlashGeometry, detect_geometry};
 use tlsr8258_hal::watchdog;
 
 use crate::flash::read;
 
+pub const GEOMETRY: FlashGeometry = FlashGeometry::MiB1;
 pub const APP: u32 = 0x8000;
 pub const MARKER: u32 = 0xF_7000;
 
@@ -15,11 +17,21 @@ pub const STOCK_LENGTH: u32 = 309_892;
 /// CRC-32 of all but the last four bytes. Those hold its complement.
 const STOCK_CRC: u32 = 0x1F9B_AD74;
 
+/// The stock bootloader that this was rehearsed with. The order is for it.
+const BOOTLOADER_LENGTH: u32 = 0x6A0C;
+const BOOTLOADER_CRC: u32 = 0x846C_F9EC;
+
 /// Header and text of the pin configuration: LED on PB4, relay on PC2.
 const CONFIG: u32 = 0xF_8000;
 const CONFIG_LENGTH: u32 = 249;
 const CONFIG_CRC: u32 = 0x1C1D_49A3;
 const FACTORY_ADDRESS: u32 = 0xF_F000;
+
+/// The size matters: a smaller chip repeats itself, and the copy of the stock
+/// image would lie inside the area that is erased for it.
+pub fn is_expected_flash() -> bool {
+    detect_geometry() == Ok(GEOMETRY) && crc(0, BOOTLOADER_LENGTH) == Some(BOOTLOADER_CRC)
+}
 
 /// The board is wired as expected, so its LED may be driven.
 pub fn is_expected_board() -> bool {
