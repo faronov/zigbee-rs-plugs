@@ -199,7 +199,8 @@ voltage guard is busy, the interrupt tries again 10 ms later.
 share one composition (`src/app.rs`) and the BL0942 on PB1/PB7.
 
 It builds `ParentRouterApp + PersistentChildren + PlugRouterApp`. Timer0
-provides the application clock, Timer1 the control interrupt, which starts
+is the clock of the application and of the control service. Timer1 only makes the
+10 ms of the control interrupt: it starts over at zero each time. The interrupt starts
 before the network stores are opened. Every object that lives until reset (device, stores,
 application, root future) sits in static RAM the linker accounts for, not on
 the stack.

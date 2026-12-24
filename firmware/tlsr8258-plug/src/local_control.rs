@@ -213,8 +213,7 @@ pub fn init(
     flash: PlugStateFlash,
     cause: StartupCause,
 ) {
-    timer::start_timer1();
-    let Some(clock) = TickMillis::new(timer::TICKS_PER_MS, timer::now_ticks1()) else {
+    let Some(clock) = TickMillis::new(timer::TICKS_PER_MS, timer::now_ticks()) else {
         enter_fault()
     };
     let Ok(link) = Link::new(METER_ADDRESS, CALIBRATION, 0) else {
@@ -242,8 +241,11 @@ pub fn init(
     // `INITIALIZED` is published.
     unsafe { core::ptr::addr_of_mut!(CONTROL).write(MaybeUninit::new(control)) };
 
-    timer::clear_timer1_irq_pending();
-    timer::set_timer1_capture_ticks(timer::now_ticks1().wrapping_add(timer::ms(TIMER_PERIOD_MS)));
+    // Timer1 starts over at zero whenever it reaches its capture value, so it
+    // makes the period and tells no time: that is Timer0. The two calls stay
+    // together. A timer that has passed its capture value runs for 179 s first.
+    timer::start_timer1();
+    timer::set_timer1_capture_ticks(timer::ms(TIMER_PERIOD_MS));
     INITIALIZED.store(true, Ordering::Release);
     timer::set_timer1_irq_enable(true);
     // The radio driver enables interrupts only once the node is a running
@@ -270,14 +272,12 @@ pub fn handle_timer_irq() {
         return;
     }
     timer::clear_timer1_irq_pending();
-    let now_ticks = timer::now_ticks1();
-    timer::set_timer1_capture_ticks(now_ticks.wrapping_add(timer::ms(TIMER_PERIOD_MS)));
     if !INITIALIZED.load(Ordering::Acquire) {
         return;
     }
     // SAFETY: the main loop only uses the state with interrupts masked.
     let control = unsafe { &mut *core::ptr::addr_of_mut!(CONTROL).cast::<Control>() };
-    let now_ms = control.clock.update(now_ticks);
+    let now_ms = control.clock.update(timer::now_ticks());
     control.interrupt(now_ms);
 }
 
@@ -288,7 +288,7 @@ fn with_state<R>(f: impl FnOnce(&mut Control, u32) -> R) -> R {
     mmio::with_irqs_disabled(|| {
         // SAFETY: the interrupt is the only other user, and it is masked.
         let control = unsafe { &mut *core::ptr::addr_of_mut!(CONTROL).cast::<Control>() };
-        let now_ms = control.clock.update(timer::now_ticks1());
+        let now_ms = control.clock.update(timer::now_ticks());
         f(control, now_ms)
     })
 }
