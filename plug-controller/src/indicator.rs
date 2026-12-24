@@ -28,9 +28,50 @@ pub const fn status_led_on(status: NetworkStatus, relay_on: bool, now_ms: u32) -
     }
 }
 
+/// Why the plug stopped before anything ran. It stays like this until it is
+/// plugged in again, with the relay open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashStop {
+    /// Nobody knows how this flash chip locks its sectors.
+    UnknownChip,
+    /// The chip did not unlock the sectors this firmware stores in.
+    Locked,
+}
+
+impl FlashStop {
+    /// Two or three short flashes, then a pause. No other state looks like this.
+    pub const fn led_on(self, now_ms: u32) -> bool {
+        let flashes = match self {
+            Self::UnknownChip => 2,
+            Self::Locked => 3,
+        };
+        let phase = (now_ms >> 8) & 7;
+        phase & 1 == 0 && phase >> 1 < flashes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flash_stop_is_told_by_its_number_of_flashes() {
+        for (stop, flashes) in [(FlashStop::UnknownChip, 2), (FlashStop::Locked, 3)] {
+            let mut last_ms = 0;
+            let mut pauses = 0;
+            let mut starts = 0;
+            for now_ms in 1..=4 * 2_048 {
+                if stop.led_on(now_ms) {
+                    if !stop.led_on(now_ms - 1) {
+                        starts += 1;
+                        pauses += usize::from(now_ms - last_ms >= 768);
+                    }
+                    last_ms = now_ms;
+                }
+            }
+            assert_eq!((starts, pauses), (4 * flashes, 4));
+        }
+    }
 
     #[test]
     fn offline_is_dark_and_joined_follows_relay() {

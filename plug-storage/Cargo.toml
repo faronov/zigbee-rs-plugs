@@ -14,6 +14,13 @@ tlsr8258-ts011f-bl0942.workspace = true
 tlsr8258-zbeacon-ts011f-bl0937.workspace = true
 zigbee-plug-controller.workspace = true
 zigbee-plug-hardware.workspace = true
+
+# The journals only exist on the target. Keeping `router` out of host builds
+# keeps the shared crates role-neutral there.
+[target.'cfg(target_arch = "tc32")'.dependencies]
+zigbee-runtime = { workspace = true, features = ["router", "green-power"] }
+
+[dev-dependencies]
 zigbee-runtime.workspace = true
 
 [lints]

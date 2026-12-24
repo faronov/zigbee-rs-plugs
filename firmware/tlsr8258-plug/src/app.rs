@@ -17,13 +17,18 @@ use plug_router_app::{AllowedMoments, PlugRouterApp, PlugStatus, Prepared};
 use router_app::{
     NoDiagnostics, NoSupervisor, ParentRouterApp, PersistentChildren, RouterParts, RouterPolicy,
 };
+use tlsr8258_hal::flash::{FlashLock, limit_writes, make_writable};
 use tlsr8258_hal::gpio;
 use tlsr8258_hal::root::RootSlot;
+use tlsr8258_hal::timer;
 use zigbee_mac::telink::TelinkRouterMac;
+use zigbee_plug_controller::FlashStop;
+use zigbee_plug_hardware::FlashRegion;
 use zigbee_plug_profile::ZigbeePlug;
 use zigbee_plug_storage::flash as storage;
 use zigbee_plug_storage::{
-    ChildTablePartition, Partitions, SecurityPartition, split_onboard_flash, stack_guard,
+    ChildTablePartition, GpProxyPartition, Partitions, SecurityPartition, split_onboard_flash,
+    stack_guard,
 };
 use zigbee_runtime::ZigbeeDevice;
 use zigbee_runtime::node::ZigbeeNode;
@@ -45,6 +50,8 @@ static ROUTER_POLICY: RouterPolicy = RouterPolicy::DEFAULT;
 type Moments = AllowedMoments<TlsrLocalControl>;
 type ChildStore = Prepared<storage::ChildStore<Moments>>;
 type SecurityStore = Prepared<storage::SecurityStore<Moments>>;
+type GpSectors = storage::GpProxySectors<Moments>;
+type GpStore = Prepared<storage::GpProxyStore<'static, Moments>>;
 type Device = ZigbeeDevice<TelinkRouterMac, Router>;
 type PlugProfile = DeviceProfile<ZigbeePlug>;
 type PlugNode = ZigbeeNode<'static, TelinkRouterMac, SecurityStore, PlugProfile, Router>;
@@ -61,6 +68,8 @@ type PlugApp = PlugRouterApp<
 >;
 
 static SECURITY_SLOT: RootSlot<{ size_of::<SecurityStore>() }> = RootSlot::new();
+static GP_SECTORS_SLOT: RootSlot<{ size_of::<GpSectors>() }> = RootSlot::new();
+static GP_STORE_SLOT: RootSlot<{ size_of::<GpStore>() }> = RootSlot::new();
 static PROFILE_SLOT: RootSlot<{ size_of::<PlugProfile>() }> = RootSlot::new();
 static APP_SLOT: RootSlot<{ size_of::<PlugApp>() }> = RootSlot::new();
 /// The root future's type is unnameable, so its size is fixed here and
@@ -93,14 +102,51 @@ impl StartupOutputs {
             core::hint::spin_loop();
         }
     }
+
+    /// The same for a flash chip this firmware cannot store in. No reset: every
+    /// start may write the chip's lock bits once.
+    fn stop(&self, stop: FlashStop) -> ! {
+        board::set_relay(&self.relay, false);
+        let mut now_ms = 0;
+        loop {
+            board::set_led(&self.led, stop.led_on(now_ms));
+            timer::sleep_ticks(timer::ms(16));
+            now_ms = now_ms.wrapping_add(16);
+        }
+    }
+}
+
+/// From here on nothing writes outside `writable`. Then open it, if the stock
+/// firmware has left it locked: with the relay open and before anything runs,
+/// the one moment for this.
+#[inline(never)]
+fn prepare_flash(writable: FlashRegion, outputs: &StartupOutputs) {
+    let range = writable.start..writable.end;
+    if limit_writes(range.clone()).is_err() {
+        outputs.fail()
+    }
+    match make_writable(range, true) {
+        Ok(FlashLock::Fits | FlashLock::Opened) => {}
+        Ok(FlashLock::UnknownChip(_)) => outputs.stop(FlashStop::UnknownChip),
+        Ok(FlashLock::Refused | FlashLock::Locked) => outputs.stop(FlashStop::Locked),
+        // The supply is low, or cannot be measured.
+        Err(_) => outputs.fail(),
+    }
 }
 
 #[inline(never)]
-fn build_profile(outputs: &StartupOutputs) -> &'static mut PlugProfile {
-    match ZigbeePlug::new(SmartPlugReporting::default()) {
-        Ok(plug) => place(&PROFILE_SLOT, plug.into_device_profile(ENDPOINT)),
-        Err(_) => outputs.fail(),
-    }
+fn build_profile() -> &'static mut PlugProfile {
+    let plug = ZigbeePlug::new(SmartPlugReporting::default());
+    place(&PROFILE_SLOT, plug.into_device_profile(ENDPOINT))
+}
+
+#[inline(never)]
+fn open_gp_store(partition: GpProxyPartition) -> (&'static GpSectors, &'static mut GpStore) {
+    let moments = AllowedMoments(TlsrLocalControl);
+    let sectors = storage::gp_proxy_sectors(partition, product::PRODUCT.flash, moments);
+    let sectors: &'static GpSectors = place(&GP_SECTORS_SLOT, sectors);
+    let store = Prepared::new(storage::gp_proxy_store(sectors));
+    (sectors, place(&GP_STORE_SLOT, store))
 }
 
 #[inline(never)]
@@ -159,13 +205,14 @@ fn build_device(
 fn build_app(
     node: PlugNode,
     children: ChildTablePartition,
+    gp_store: &'static mut GpStore,
     meter: Bl0942Meter,
 ) -> &'static mut PlugApp {
     let layout = product::PRODUCT.flash;
     let moments = AllowedMoments(TlsrLocalControl);
     let mut children = Prepared::new(storage::child_table_store(children, layout, moments));
     children.locate();
-    let Ok(router) = ParentRouterApp::new(
+    let Ok(mut router) = ParentRouterApp::new(
         node,
         PersistentChildren::new(children),
         &ROUTER_POLICY,
@@ -177,6 +224,7 @@ fn build_app(
     ) else {
         local_control::enter_fault()
     };
+    router.set_green_power_store(gp_store);
     place(
         &APP_SLOT,
         PlugRouterApp::new(router, meter, TlsrClock::new()),
@@ -206,7 +254,7 @@ fn init() -> Pin<&'static mut impl Future> {
     let clocks_ready = tlsr8258_hal::clocks::init().is_ok();
     // Timer0 backs every bounded HAL wait and the ADC-based Zbit flash
     // voltage guard.
-    tlsr8258_hal::timer::init();
+    timer::init();
     let gpio_ready = resources.initialize_safe().is_ok();
 
     let board::BoardResources {
@@ -235,12 +283,15 @@ fn init() -> Pin<&'static mut impl Future> {
         outputs.fail()
     }
 
-    let profile = build_profile(&outputs);
+    prepare_flash(layout.writable(), &outputs);
+
+    let profile = build_profile();
     // Hardware AES is installed before any key material is touched below.
     let device = build_device(ieee_address, aes, &outputs, profile);
 
     let Partitions {
         children,
+        gp_proxy,
         app_nv,
         security,
         ..
@@ -272,20 +323,25 @@ fn init() -> Pin<&'static mut impl Future> {
         local_control::enter_fault()
     }
     security.locate();
-    let app = build_app(ZigbeeNode::new(device, security, profile), children, meter);
+    let (gp_sectors, gp_store) = open_gp_store(gp_proxy);
+    gp_store.locate();
+    let node = ZigbeeNode::new(device, security, profile);
+    let app = build_app(node, children, gp_store, meter);
 
-    let future = place(&FUTURE_SLOT, drive(app));
+    let future = place(&FUTURE_SLOT, drive(app, gp_sectors));
     // SAFETY: `future` is the only reference into `FUTURE_SLOT`, which is
     // `'static` and never reused, so the value can never move again.
     unsafe { Pin::new_unchecked(future) }
 }
 
 /// Run the plug until its first fatal error.
-async fn drive(app: &'static mut PlugApp) {
+async fn drive(app: &'static mut PlugApp, gp_sectors: &'static GpSectors) {
     if app.initialize().await.is_err() {
         return;
     }
     while app.step().await.is_ok() {
+        // The app prepares its other journals. It does not see this one.
+        gp_sectors.prepare();
         stack_guard::check();
     }
 }

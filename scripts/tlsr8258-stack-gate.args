@@ -42,7 +42,9 @@ child-persist=(persist_children_if_dirty|clear_persisted_child_table|^<zigbee_ru
 # The network stack's journals ask the control service before every write, from
 # deep inside a received frame. That sets the plug-state budget.
 --chain-budget
-plug-state=^<zigbee_plug_controller::(state_log::StateLog|service::ControlService)<=10496
+plug-state=^<zigbee_plug_controller::(state_log::StateLog|service::ControlService)<=10752
+--chain-budget
+gp-persist=(persist_gp_proxy_table_if_dirty|restore_gp_proxy_table|clear_gp_proxy_table|^<zigbee_runtime::gp_store::GpProxyJournal<)=9728
 --chain-budget
 security-replay-cache=^<zigbee_runtime::security_journal::SecurityStateJournal<=11008
 --chain-budget
@@ -56,6 +58,11 @@ factory-reset-leave=(factory_reset|nlme_leave|handle_mgmt_leave_req|complete_pen
 # one, and the control interrupt reaches it when it stores an inhibit.
 --indirect-edge
 ^tlsr8258_hal::flash::ensure_safe_flash$=^tlsr8258_hal::adc::adc_flash_voltage_guard$
+
+# The Proxy Table store is attached as `&mut dyn GpProxyStore`. The plug has
+# exactly one implementation, so its frames are counted.
+--indirect-edge
+(RouterCore<.*>::(activate_network|clear_gp_proxy_table|clear_stale_gp_proxy_table_before_fresh|restore_gp_proxy_table|persist_gp_proxy_table_if_dirty|persist_aps_tables_if_dirty::\{closure#0\})|ZigbeeDevice<.*>::(load_gp_proxy_table|save_gp_proxy_table_if_dirty|clear_persisted_gp_proxy_table)::<dyn .*>)$=^<plug_router_app::journal::Prepared<.*> as zigbee_runtime::gp_store::GpProxyStore>::(load_into|store)$
 
 # Reviewed functions with unresolved indirect call sites (dyn FnMut / cluster
 # vtables / flash guard hooks). Any new one fails the gate.

@@ -92,7 +92,7 @@ Their only difference is the statically selected network frontend.
 ### `PlugRouterApp`
 
 `PlugRouterApp` wraps
-[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/ebafbd9d49efd7787b19ff6676e675f1df325971/apps/router/src/app.rs).
+[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6/apps/router/src/app.rs).
 It requires:
 
 - a `ParentMacDriver`;
@@ -105,7 +105,7 @@ before parent service begins. The TLSR8258 products use this composition.
 ### `AlwaysOnEndDevicePlugApp`
 
 `AlwaysOnEndDevicePlugApp` wraps
-[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/ebafbd9d49efd7787b19ff6676e675f1df325971/apps/router/src/app.rs).
+[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6/apps/router/src/app.rs).
 It needs only `MacDriver`, and its role is statically
 `zigbee_runtime::role::EndDevice`.
 
@@ -168,7 +168,8 @@ loop.
 ### Flash writes of the main loop
 
 ```text
-SecurityStateJournal, ChildTableJournal      zigbee-runtime
+SecurityStateJournal, ChildTableJournal,
+GpProxyJournal                               zigbee-runtime
   in Prepared                                plug-router-app: tells the sectors
                                              where the newest record is
   on Sectors                                 plug-controller: splits pages, erases
@@ -181,7 +182,8 @@ SecurityStateJournal, ChildTableJournal      zigbee-runtime
 A new journal needs an implementation of `Journal`, which names its sectors, and
 its store trait on `Prepared`. The condition: after a successful store the last
 written sector holds everything that counts. `locate` runs once at every start,
-while the relay is open. For the rules see
+while the relay is open. The router keeps the Green Power store as a trait object, so
+that journal borrows its `Sectors`, and the firmware's main loop prepares them. For the rules see
 [`safety.md`](safety.md#flash-and-the-control-interrupt).
 
 `ControlService` owns the plug state's flash partition, so the interrupt and
@@ -233,7 +235,7 @@ Both 512 KiB and 1 MiB layouts use the same protected low-flash boundaries:
 | `0x00000..0x64000` | Product firmware image | Image must end **strictly before** `0x64000` |
 | `0x64000..0x6C000` | Product persistence | Plug state (`StateLog`), a ring of eight sectors |
 | `0x6C000..0x6E000` | Product persistence | Reserved for APS bindings, groups and application link keys |
-| `0x6E000..0x70000` | Product persistence | Reserved for the Green Power Proxy Table |
+| `0x6E000..0x70000` | Product persistence | Green Power Proxy Table |
 | `0x70000..0x72000` | Product persistence | Two-sector durable child-table journal |
 | `0x72000..0x74000` | - | Not used |
 | `0x74000..0x76000` | Product persistence | Zigbee credentials and crash-safe frame-counter bounds |
@@ -256,7 +258,8 @@ once and receives one single-use token per partition. The linker scripts export
 all boundaries and reject an image at or above the first journal. The build
 helper independently checks the ELF, binary size, RAM/cache/stack layout, and
 linked journal/router symbols. Every erase and program first checks the stack
-guard.
+guard, and is one step with the interrupts masked. When a sector may be erased:
+[safety.md](safety.md#flash-and-the-control-interrupt).
 
 ### EFR32MG21 proof
 
@@ -359,6 +362,9 @@ and electrical validation.
 ## Core revision
 
 Every manifest pins the same immutable core commit,
-[`ebafbd9`](https://github.com/faronov/zigbee-rs/tree/ebafbd9d49efd7787b19ff6676e675f1df325971).
+[`37a9ea6`](https://github.com/faronov/zigbee-rs/tree/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6),
+except `firmware/tuya-return`. That loader keeps the core and the board crate it was
+rehearsed with, because only that image may be sent; a new HAL changes its bytes even
+where the loader does not use what is new.
 The build helper also takes the static stack tool from that checkout, so the
 gate always matches the pinned core.

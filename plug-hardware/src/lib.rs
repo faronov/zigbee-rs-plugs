@@ -137,6 +137,12 @@ impl FlashLayout {
         }
         Ok(())
     }
+
+    /// Everything the firmware may ever erase or program, in one range. It lies
+    /// between the image and the stock or factory records.
+    pub const fn writable(self) -> FlashRegion {
+        FlashRegion::new(self.application_nv.start, self.security_journal.end)
+    }
 }
 
 pub const TLSR8258_512K_LAYOUT: FlashLayout = FlashLayout {
@@ -225,6 +231,29 @@ mod tests {
             }
             // Outside the staging area of the stock bootloader.
             assert!(layout.application_nv.end <= 0x7_0000);
+        }
+    }
+
+    #[test]
+    fn the_writable_range_holds_the_journals_and_nothing_else() {
+        for layout in [TLSR8258_512K_LAYOUT, TLSR8258_1M_LAYOUT] {
+            let writable = layout.writable();
+            for journal in [
+                layout.application_nv,
+                layout.aps_table_journal,
+                layout.gp_proxy_journal,
+                layout.child_table_journal,
+                layout.security_journal,
+            ] {
+                assert!(writable.start <= journal.start && journal.end <= writable.end);
+            }
+            assert!(writable.start >= layout.firmware.end);
+            assert!(writable.end <= layout.factory_data.start);
+            assert!(
+                layout
+                    .stock_protected
+                    .is_none_or(|stock| writable.end <= stock.start)
+            );
         }
     }
 

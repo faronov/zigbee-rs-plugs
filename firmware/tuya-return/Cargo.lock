@@ -134,6 +134,7 @@ source = "git+https://github.com/faronov/zigbee-rs.git?rev=ebafbd9d49efd7787b19f
 [[package]]
 name = "tlsr8258-ts011f-bl0942"
 version = "0.1.0-alpha.1"
+source = "git+https://github.com/faronov/zigbee-rs-plugs.git?rev=cc3a64389a68f1d1eade0edf38b18bccb9527dec#cc3a64389a68f1d1eade0edf38b18bccb9527dec"
 dependencies = [
  "tlsr8258-hal",
  "zigbee-plug-hardware",
@@ -163,3 +164,4 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "zigbee-plug-hardware"
 version = "0.1.0-alpha.1"
+source = "git+https://github.com/faronov/zigbee-rs-plugs.git?rev=cc3a64389a68f1d1eade0edf38b18bccb9527dec#cc3a64389a68f1d1eade0edf38b18bccb9527dec"

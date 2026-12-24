@@ -8,10 +8,13 @@ repository = "https://github.com/faronov/zigbee-rs-plugs"
 description = "First over-the-air image for one stock Tuya plug: shows that it runs, then puts the stock firmware back"
 publish = false
 
+# Everything here stays at the revisions the loader was rehearsed with, also when
+# the plug firmware moves on: `tuya-ota check-loader` accepts only that image. To
+# change them, rehearse the new loader first.
 [dependencies]
 tlsr8258-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "ebafbd9d49efd7787b19ff6676e675f1df325971" }
 tlsr8258-rt = { git = "https://github.com/faronov/zigbee-rs.git", rev = "ebafbd9d49efd7787b19ff6676e675f1df325971" }
-tlsr8258-ts011f-bl0942 = { path = "../../boards/tlsr8258-ts011f-bl0942" }
+tlsr8258-ts011f-bl0942 = { git = "https://github.com/faronov/zigbee-rs-plugs.git", rev = "cc3a64389a68f1d1eade0edf38b18bccb9527dec" }
 
 [lints.rust]
 unsafe_code = "allow"

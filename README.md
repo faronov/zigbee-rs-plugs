@@ -8,7 +8,7 @@
 > supply. See [docs/safety.md](docs/safety.md).
 
 Pure-Rust, heap-free smart-plug products built on
-[`zigbee-rs@ebafbd9`](https://github.com/faronov/zigbee-rs/tree/ebafbd9d49efd7787b19ff6676e675f1df325971).
+[`zigbee-rs@37a9ea6`](https://github.com/faronov/zigbee-rs/tree/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6).
 
 The repository is the plug side of the core's cross-platform application
 model. It keeps application/profile behavior, product policy,
@@ -73,9 +73,9 @@ The EFR32 target is a **relay-only portability proof**. Its PC3/EXP10 signal is
 only a low-voltage logic output, and its meter supplies labeled synthetic
 zero-load data. It is not a mains-switching or metering implementation.
 
-**Green Power is not in the images yet.** The Proxy Basic is implemented and
-host-tested in the shared app, but with the full router tables it needs about
-1 KB more RAM than the core leaves at this revision. See the
+Both TLSR8258 images are a Green Power Proxy Basic: the core declares endpoint
+242, and the Proxy Table survives a power cut. Bindings and groups do not yet.
+The router tables keep their full size. See the
 [RAM budget](firmware/tlsr8258-plug/README.md#ram-budget-and-green-power).
 
 [docs/safety.md](docs/safety.md#minimum-behaviour) lists which safety behaviour
@@ -126,9 +126,9 @@ docs/                   architecture, hardware, evidence, and safety
 ## Development checkout
 
 The manifests pin every core/HAL dependency to immutable `zigbee-rs` commit
-[`ebafbd9d49efd7787b19ff6676e675f1df325971`](https://github.com/faronov/zigbee-rs/commit/ebafbd9d49efd7787b19ff6676e675f1df325971).
+[`37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6`](https://github.com/faronov/zigbee-rs/commit/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6).
 Cargo fetches that revision directly; an adjacent core checkout is not
-required.
+required. Only `firmware/tuya-return` stays at the revisions it was rehearsed with.
 
 The workspace and EFR proof use Rust `1.98.0` from `rust-toolchain.toml`:
 
@@ -138,7 +138,7 @@ cargo check --workspace --all-targets --locked
 cargo build --workspace --release --locked
 cargo test --workspace --locked
 cargo test -p plug-router-app --features router --locked
-cargo test -p plug-router-app --features green-power --test green_power --locked
+cargo test -p plug-router-app --features green-power --test green_power --test green_power_journal --locked
 cargo clippy --workspace --all-targets --locked -- \
   -D warnings -A clippy::chunks-exact-to-as-chunks
 cargo doc --workspace --no-deps --locked
@@ -160,7 +160,7 @@ The two firmware roots are validated separately:
   ```
 
 Development links in these documents intentionally target the reviewed
-[`ebafbd9`](https://github.com/faronov/zigbee-rs/tree/ebafbd9d49efd7787b19ff6676e675f1df325971)
+[`37a9ea6`](https://github.com/faronov/zigbee-rs/tree/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6)
 core revision.
 Read [docs/safety.md](docs/safety.md) before connecting any programmer or
 load. Hardware and protocol provenance is listed in

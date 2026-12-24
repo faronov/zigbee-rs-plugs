@@ -7,10 +7,14 @@ repository.workspace = true
 description = "zigbee-rs Smart Plug profile adapter"
 
 [dependencies]
+heapless.workspace = true
 zigbee-mac.workspace = true
 zigbee-plug-core.workspace = true
 zigbee-runtime.workspace = true
 zigbee-zcl.workspace = true
+
+[dev-dependencies]
+zigbee-mac = { workspace = true, features = ["mock"] }
 
 [lints]
 workspace = true

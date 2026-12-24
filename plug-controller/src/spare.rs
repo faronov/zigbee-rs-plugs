@@ -75,9 +75,15 @@ impl<F: NorFlash, M: Moments> Sectors<F, M> {
 
     /// The journal holds nothing. Its first record goes into the first sector.
     pub fn note_empty(&self) {
-        let mut inner = self.0.borrow_mut();
         // As if the second one were full.
-        inner.written = Some((1, F::ERASE_SIZE as u16));
+        self.note_newest(F::ERASE_SIZE as u32);
+    }
+
+    /// The journal has read its newest record from the sector at `start`. It is
+    /// taken for full, because nobody has seen how far it is written.
+    pub fn note_newest(&self, start: u32) {
+        let mut inner = self.0.borrow_mut();
+        inner.written = Some(((start / Inner::<F, M>::SECTOR) as u8, F::ERASE_SIZE as u16));
         inner.is_newest = true;
     }
 
@@ -140,58 +146,73 @@ impl<F: NorFlash, M: Moments> Inner<F, M> {
             }
         }
     }
-}
-
-impl<F: ErrorType, M> ErrorType for Sectors<F, M> {
-    type Error = F::Error;
-}
-
-impl<F: ReadNorFlash, M> ReadNorFlash for Sectors<F, M> {
-    const READ_SIZE: usize = F::READ_SIZE;
-
-    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), F::Error> {
-        self.0.get_mut().flash.read(offset, bytes)
-    }
-
-    fn capacity(&self) -> usize {
-        self.0.borrow().flash.capacity()
-    }
-}
-
-impl<F: NorFlash, M: Moments> NorFlash for Sectors<F, M> {
-    const WRITE_SIZE: usize = F::WRITE_SIZE;
-    const ERASE_SIZE: usize = F::ERASE_SIZE;
 
     /// Waits for a good moment, unless the sector is ready.
     fn erase(&mut self, from: u32, to: u32) -> Result<(), F::Error> {
-        let inner = self.0.get_mut();
-        let sector = (from / Inner::<F, M>::SECTOR) as u8;
-        if inner.spare_ready && inner.written.is_some_and(|(written, _)| written != sector) {
+        let sector = (from / Self::SECTOR) as u8;
+        if self.spare_ready && self.written.is_some_and(|(written, _)| written != sector) {
             return Ok(());
         }
-        inner.step(FlashWork::EraseNow, |flash| flash.erase(from, to))
+        self.step(FlashWork::EraseNow, |flash| flash.erase(from, to))
     }
 
     /// Waits before every page until the meter does not answer.
     fn write(&mut self, mut offset: u32, mut bytes: &[u8]) -> Result<(), F::Error> {
-        let inner = self.0.get_mut();
-        inner.wrote = true;
+        self.wrote = true;
         while !bytes.is_empty() {
             let left_in_page = (PAGE - offset % PAGE) as usize;
             let (page, rest) = bytes.split_at(left_in_page.min(bytes.len()));
-            let sector = (offset / Inner::<F, M>::SECTOR) as u8;
-            let end = (offset % Inner::<F, M>::SECTOR) as u16 + page.len() as u16;
-            inner.written = Some(match inner.written {
+            let sector = (offset / Self::SECTOR) as u8;
+            let end = (offset % Self::SECTOR) as u16 + page.len() as u16;
+            self.written = Some(match self.written {
                 Some((written, before)) if written == sector => (sector, before.max(end)),
                 _ => {
-                    inner.spare_ready = false;
+                    self.spare_ready = false;
                     (sector, end)
                 }
             });
-            inner.step(FlashWork::Page, |flash| flash.write(offset, page))?;
+            self.step(FlashWork::Page, |flash| flash.write(offset, page))?;
             offset += page.len() as u32;
             bytes = rest;
         }
         Ok(())
     }
 }
+
+/// A journal owns its sectors, or borrows them when the main loop cannot reach
+/// into the journal for [`Sectors::prepare`].
+macro_rules! nor_flash {
+    ($sectors:ty) => {
+        impl<F: ErrorType, M> ErrorType for $sectors {
+            type Error = F::Error;
+        }
+
+        impl<F: ReadNorFlash, M> ReadNorFlash for $sectors {
+            const READ_SIZE: usize = F::READ_SIZE;
+
+            fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), F::Error> {
+                self.0.borrow_mut().flash.read(offset, bytes)
+            }
+
+            fn capacity(&self) -> usize {
+                self.0.borrow().flash.capacity()
+            }
+        }
+
+        impl<F: NorFlash, M: Moments> NorFlash for $sectors {
+            const WRITE_SIZE: usize = F::WRITE_SIZE;
+            const ERASE_SIZE: usize = F::ERASE_SIZE;
+
+            fn erase(&mut self, from: u32, to: u32) -> Result<(), F::Error> {
+                self.0.borrow_mut().erase(from, to)
+            }
+
+            fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), F::Error> {
+                self.0.borrow_mut().write(offset, bytes)
+            }
+        }
+    };
+}
+
+nor_flash!(Sectors<F, M>);
+nor_flash!(&Sectors<F, M>);

@@ -19,7 +19,7 @@ Both scripts export:
   `0x64000..0x6C000`;
 - `_aps_nv_start_` / `_aps_nv_end_` — reserved for the APS-table journal,
   `0x6C000..0x6E000`;
-- `_gp_nv_start_` / `_gp_nv_end_` — reserved for the Green Power Proxy Table,
+- `_gp_nv_start_` / `_gp_nv_end_` — Green Power Proxy Table,
   `0x6E000..0x70000`;
 - `_child_nv_start_` / `_child_nv_end_` — child-table journal,
   `0x70000..0x72000`;

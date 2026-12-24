@@ -2,64 +2,20 @@
 
 #[path = "../../../plug-controller/tests/common/mod.rs"]
 mod common;
+mod moments;
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-
-use common::{ByteFlash, Flash, GOOD, Glitch, Meter, Nor, Plug, Remains};
+use common::{ByteFlash, Flash, Glitch, Nor, Plug, Remains};
+use moments::{Door, Heater, SECTOR_B, load, state};
 use plug_router_app::{Prepared, SpareSector};
 use zigbee_aps::security::{ApsKeyType, ApsReplayCounter, ApsReplayOrigin};
-use zigbee_plug_controller::{FlashWork, Moments, Search, Sectors};
-use zigbee_plug_core::Reading;
+use zigbee_plug_controller::{FlashWork, Sectors};
 use zigbee_runtime::child_store::{
     ChildTableJournal, ChildTableStore, PersistentChild, PersistentChildTable,
 };
 use zigbee_runtime::security_journal::SecurityStateJournal;
 use zigbee_runtime::security_store::{
-    PersistentReplayCounter, PersistentSecurityState, ReplayCounterTombstone, SecurityStateStore,
+    PersistentReplayCounter, ReplayCounterTombstone, SecurityStateStore,
 };
-
-const SECTOR_B: u32 = 4096;
-
-/// Stands for the control service: records every request, and refuses some.
-#[derive(Clone, Default)]
-struct Door {
-    done: Rc<RefCell<Vec<FlashWork>>>,
-    refused: Rc<RefCell<Vec<FlashWork>>>,
-    /// Requests to refuse before the next one passes.
-    waits: Rc<Cell<usize>>,
-    never_ahead: Rc<Cell<bool>>,
-}
-
-impl Door {
-    fn erases(&self) -> Vec<FlashWork> {
-        let mut done = self.done.borrow().clone();
-        done.retain(|work| *work != FlashWork::Page);
-        done
-    }
-}
-
-impl Moments for Door {
-    fn run<R>(
-        &mut self,
-        work: FlashWork,
-        _: &mut Search,
-        step: &mut impl FnMut() -> R,
-    ) -> Option<R> {
-        let ahead = matches!(work, FlashWork::EraseAhead | FlashWork::EraseSoon);
-        if ahead && self.never_ahead.get() {
-            self.refused.borrow_mut().push(work);
-            return None;
-        }
-        if let Some(left) = self.waits.get().checked_sub(1) {
-            self.waits.set(left);
-            self.refused.borrow_mut().push(work);
-            return None;
-        }
-        self.done.borrow_mut().push(work);
-        Some(step())
-    }
-}
 
 type Security = Prepared<SecurityStateJournal<Sectors<ByteFlash, Door>>>;
 type Children = Prepared<ChildTableJournal<Sectors<ByteFlash, Door>>>;
@@ -72,24 +28,6 @@ fn security(flash: &Flash, door: &Door) -> Security {
 fn children(flash: &Flash, door: &Door) -> Children {
     let sectors = Sectors::new(ByteFlash(flash.clone()), door.clone());
     Prepared::new(ChildTableJournal::new(sectors, 0, SECTOR_B))
-}
-
-fn state(counter: u32) -> PersistentSecurityState {
-    let mut state = PersistentSecurityState::empty();
-    state.commissioned = true;
-    state.extended_pan_id = [0xBB; 8];
-    state.pan_id = 0x1234;
-    state.short_address = 0x5678;
-    state.ieee_address = [0x11; 8];
-    state.channel = 15;
-    state.update_id_valid = true;
-    state.network_key = [0x42; 16];
-    state.global_counter_limit = counter;
-    state.tclk_present = true;
-    state.trust_center_address = [0xCC; 8];
-    state.trust_center_link_key = [0x5A; 16];
-    state.tclk_counter_limit = 0x400;
-    state
 }
 
 fn replay(partner: u8, counter: u32) -> PersistentReplayCounter {
@@ -340,73 +278,6 @@ fn nothing_is_erased_ahead_on_a_guess() {
             }
         }
     }
-}
-
-/// A plug and its main loop. A refused request lets 10 ms pass. A page takes
-/// 10 ms and an erase 0.8 s, in which nothing else runs.
-#[derive(Clone)]
-struct Heater {
-    plug: Rc<RefCell<Plug>>,
-    erases: Rc<Cell<u32>>,
-    /// How often the main loop had to wait.
-    waits: Rc<Cell<u32>>,
-}
-
-impl Heater {
-    fn new(plug: Plug) -> Self {
-        Self {
-            plug: Rc::new(RefCell::new(plug)),
-            erases: Rc::default(),
-            waits: Rc::default(),
-        }
-    }
-
-    fn interrupt(plug: &mut Plug) {
-        plug.interrupt();
-        // The answer comes in just before every full second.
-        plug.service.note_meter(plug.now_ms % 1_000 >= 930);
-    }
-
-    /// Time from the call of a store to its return.
-    fn time<R>(&self, store: impl FnOnce() -> R) -> u32 {
-        let start_ms = self.plug.borrow().now_ms;
-        store();
-        self.plug.borrow().now_ms - start_ms
-    }
-}
-
-impl Moments for Heater {
-    fn run<R>(
-        &mut self,
-        work: FlashWork,
-        search: &mut Search,
-        step: &mut impl FnMut() -> R,
-    ) -> Option<R> {
-        let plug = &mut *self.plug.borrow_mut();
-        if !plug.service.allows(plug.now_ms, work, search) {
-            if work == FlashWork::EraseNow || work == FlashWork::Page {
-                self.waits.set(self.waits.get() + 1);
-                Self::interrupt(plug);
-            }
-            return None;
-        }
-        let result = step();
-        plug.now_ms += if work == FlashWork::Page {
-            10
-        } else {
-            self.erases.set(self.erases.get() + 1);
-            800
-        };
-        Some(result)
-    }
-}
-
-fn load(current_ma: u32) -> Meter {
-    Meter::Reads(Reading {
-        current_ma,
-        active_power_mw: current_ma as i32 * 230,
-        ..GOOD
-    })
 }
 
 /// Start a plug on these two journals and switch the heater on. It runs without

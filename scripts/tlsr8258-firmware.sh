@@ -133,6 +133,7 @@ verify_symbols() {
     local present_all=(
         "zigbee_runtime::role::Router"
         "zigbee_runtime::child_store::ChildTableJournal"
+        "zigbee_runtime::gp_store::GpProxyJournal"
         "zigbee_mac::soft_mac::parent::Parent<8, 8, 0>"
         "::handle_parent_command"
         "::queue_pending_child_update"
@@ -187,7 +188,7 @@ verify_symbols() {
         exit 1
     fi
 
-    echo "symbol-gate OK (EXPERIMENTAL, not hardware-proven): hardware AES and durable ChildTableJournal present; software AES and RamChildTableStore absent; parent Router path present; ED-timeout client + EndDevice/RelayRouter roles absent"
+    echo "symbol-gate OK (EXPERIMENTAL, not hardware-proven): hardware AES and durable child and Green Power Proxy journals present; software AES and RamChildTableStore absent; parent Router path present; ED-timeout client + EndDevice/RelayRouter roles absent"
 }
 
 # The SRAM-resident flash command routines run while the MSPI bus is busy

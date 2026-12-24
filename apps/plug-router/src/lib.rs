@@ -16,8 +16,6 @@
 
 mod app;
 mod capabilities;
-#[cfg(feature = "green-power")]
-mod green_power;
 mod journal;
 mod meter;
 mod status;
@@ -26,8 +24,6 @@ mod status;
 pub use app::PlugRouterApp;
 pub use app::{AlwaysOnEndDevicePlugApp, PlugRouterError, PlugStepOutcome};
 pub use capabilities::{LocalControl, PlugClock};
-#[cfg(feature = "green-power")]
-pub use green_power::declare_green_power_endpoint;
 pub use journal::{AllowedMoments, Prepared, SpareSector};
 pub use meter::MeterService;
 pub use status::{PlugStatus, network_status_for_router};

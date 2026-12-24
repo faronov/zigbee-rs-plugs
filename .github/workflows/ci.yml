@@ -64,7 +64,7 @@ jobs:
         run: cargo test -p plug-router-app --features router --locked
 
       - name: Test Green Power Proxy application mode
-        run: cargo test -p plug-router-app --features green-power --test green_power --locked
+        run: cargo test -p plug-router-app --features green-power --test green_power --test green_power_journal --locked
 
       - name: Clippy workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
