@@ -159,7 +159,7 @@ const CASES: &[Case] = &[
             plug.run(1_000);
             for _ in 0..3_010 {
                 plug.interrupt();
-                let _ = plug.service.allows(plug.now_ms, FlashWork::EraseNow);
+                let _ = plug.allows(FlashWork::EraseNow);
             }
             while_running(&plug)
         },

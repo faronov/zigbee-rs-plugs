@@ -12,7 +12,7 @@ use std::f64::consts::{PI, SQRT_2};
 
 use bl0942::{Calibration, Link, LinkEvent, Port, PortError};
 use common::{Flash, Nor};
-use zigbee_plug_controller::{ControlService, FlashWork};
+use zigbee_plug_controller::{ControlService, FlashWork, Search};
 use zigbee_plug_core::{Fault, ProtectionConfig, Reading, StartupCause};
 
 const VOLTS: f64 = 230.0;
@@ -405,7 +405,11 @@ fn an_erase_finds_its_moment_under_every_healthy_load() {
         bench.run(12_000);
         for _ in 0..4 {
             let start_ms = bench.now_ms;
-            while !bench.service.allows(bench.now_ms, FlashWork::EraseNow) {
+            let mut search = Search::new();
+            while !bench
+                .service
+                .allows(bench.now_ms, FlashWork::EraseNow, &mut search)
+            {
                 bench.run(10);
                 assert!(bench.chip.relay_on, "{name}");
             }

@@ -13,7 +13,7 @@ use core::cell::RefCell;
 
 use embedded_storage::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
 
-use crate::service::FlashWork;
+use crate::service::{FlashWork, Search};
 
 /// A page program operation never crosses a multiple of this.
 const PAGE: u32 = 256;
@@ -22,7 +22,12 @@ const PAGE: u32 = 256;
 pub trait Moments {
     /// Run `step` with the interrupt masked if `work` is allowed now, and keep
     /// it masked until `step` has returned. `None` if it is not allowed.
-    fn run<R>(&mut self, work: FlashWork, step: &mut impl FnMut() -> R) -> Option<R>;
+    fn run<R>(
+        &mut self,
+        work: FlashWork,
+        search: &mut Search,
+        step: &mut impl FnMut() -> R,
+    ) -> Option<R>;
 }
 
 /// The two sectors of one journal. The methods take `&self`, because a journal
@@ -40,6 +45,7 @@ struct Inner<F, M> {
     /// earlier run erased does not count: the power may have failed in it.
     spare_ready: bool,
     wrote: bool,
+    search: Search,
 }
 
 impl<F: NorFlash, M: Moments> Sectors<F, M> {
@@ -51,6 +57,7 @@ impl<F: NorFlash, M: Moments> Sectors<F, M> {
             is_newest: false,
             spare_ready: false,
             wrote: false,
+            search: Search::new(),
         }))
     }
 
@@ -96,16 +103,22 @@ impl<F: NorFlash, M: Moments> Inner<F, M> {
         if !self.is_newest || self.spare_ready {
             return;
         }
-        let work = if u32::from(end) * 4 >= Self::SECTOR * 3 {
+        let work = if u32::from(end) * 2 >= Self::SECTOR {
             FlashWork::EraseSoon
         } else {
             FlashWork::EraseAhead
         };
         let start = u32::from(1 - sector) * Self::SECTOR;
-        let Self { flash, moments, .. } = self;
+        let Self {
+            flash,
+            moments,
+            search,
+            ..
+        } = self;
         // A failure shows when the journal needs the sector.
         self.spare_ready = matches!(
-            moments.run(work, &mut || flash.erase(start, start + Self::SECTOR)),
+            moments.run(work, search, &mut || flash
+                .erase(start, start + Self::SECTOR)),
             Some(Ok(()))
         );
     }
@@ -115,9 +128,14 @@ impl<F: NorFlash, M: Moments> Inner<F, M> {
         work: FlashWork,
         mut step: impl FnMut(&mut F) -> Result<(), F::Error>,
     ) -> Result<(), F::Error> {
-        let Self { flash, moments, .. } = self;
+        let Self {
+            flash,
+            moments,
+            search,
+            ..
+        } = self;
         loop {
-            if let Some(result) = moments.run(work, &mut || step(flash)) {
+            if let Some(result) = moments.run(work, search, &mut || step(flash)) {
                 return result;
             }
         }

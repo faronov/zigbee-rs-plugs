@@ -275,3 +275,93 @@ fn a_ring_of_eight_sectors_wears_evenly_and_never_goes_back() {
         }
     }
 }
+
+/// The next sector ignores its erase and every write, without a word. It is full
+/// of older records, one of them with the very same content. Nothing counts as
+/// stored, and no older record comes back.
+#[test]
+fn a_sector_that_ignores_everything_is_never_taken_for_a_new_record() {
+    for sectors in [2, 8] {
+        let (mut log, flash) = open(Nor::with_sectors(sectors));
+        let round = sectors as u64 * SLOTS;
+        for energy in 1..=round {
+            store(&mut log, state(energy)).unwrap();
+        }
+        flash.0.borrow_mut().stuck = Some(0);
+        // The first slot of the first sector says exactly this.
+        let old = state(1);
+        assert!(!log.store(old).unwrap());
+        log.make_room().unwrap();
+        assert!(log.store(old).is_err());
+        assert_eq!(*log.state(), state(round));
+        assert_eq!(found_in(flash.content()), state(round));
+        // A withdrawal still reaches the newest record.
+        log.withdraw_relay().unwrap();
+        assert_eq!(found_in(flash.content()).relay, StoredRelay::Unsettled);
+    }
+}
+
+/// The same if the erase worked for the first slot only: a write into the next
+/// one is not covered by what an older record left there.
+#[test]
+fn only_an_erased_slot_is_written() {
+    let (mut log, flash) = open(Nor::with_sectors(2));
+    for energy in 1..=2 * SLOTS {
+        store(&mut log, state(energy)).unwrap();
+    }
+    let second = flash.content().bytes[32..64].to_vec();
+    log.make_room().unwrap();
+    {
+        let nor = &mut *flash.0.borrow_mut();
+        nor.bytes[32..64].copy_from_slice(&second);
+        nor.programmed[32..64].fill(true);
+    }
+    assert!(log.store(state(1_000)).unwrap());
+    assert!(!log.store(state(1_001)).unwrap(), "this sector has ended");
+    assert_eq!(found_in(flash.content()), state(1_000));
+}
+
+/// The erase of the next sector did not take. Nothing is written over what is
+/// there; the flash model would not allow it.
+#[test]
+fn a_new_sector_is_written_only_if_it_is_erased() {
+    let start = stored(2 * SLOTS);
+    let (mut log, flash) = open(start.clone());
+    log.make_room().unwrap();
+    {
+        let nor = &mut *flash.0.borrow_mut();
+        nor.bytes[..SECTOR].copy_from_slice(&start.bytes[..SECTOR]);
+        nor.programmed[..SECTOR].fill(true);
+    }
+    let writes = flash.writes();
+    assert!(log.store(state(1_000)).is_err());
+    assert_eq!(flash.writes(), writes);
+    assert_eq!(found_in(flash.content()), state(2 * SLOTS));
+}
+
+/// The slot looked erased, the write did nothing, and reading back finds a whole
+/// record with the right content. It is still not the one that was written if its
+/// number is an older one, or if it carries the mark of a replaced one.
+#[test]
+fn only_the_record_just_written_is_adopted() {
+    let last = 2 * SLOTS;
+    // What a next record leaves in slot 0, and then the one after it.
+    let (mut other, further) = open(stored(last));
+    store(&mut other, state(last + 1)).unwrap();
+    store(&mut other, state(last + 2)).unwrap();
+    let replaced = further.content().bytes[..32].to_vec();
+    let mut old = stored(last).bytes[..32].to_vec();
+    old[20..24].fill(0xFF);
+    for (there, content) in [(old, state(1)), (replaced, state(last + 1))] {
+        let (mut log, flash) = open(stored(last));
+        log.make_room().unwrap();
+        {
+            let nor = &mut *flash.0.borrow_mut();
+            nor.bytes[..32].copy_from_slice(&there);
+            nor.stuck = Some(0);
+            nor.blank_reads = 1;
+        }
+        assert!(log.store(content).is_err());
+        assert_eq!(*log.state(), state(last));
+    }
+}

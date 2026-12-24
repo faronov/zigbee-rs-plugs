@@ -228,6 +228,8 @@ two this follows from their source. None was tried with a plug.
 
 ## What is stored, and when
 
+The format before #6 is not read; nobody has it.
+
 Relay state, fault, watchdog resets, setting and energy are one checksummed
 32-byte record (`plug-controller/src/state_log.rs`).
 
@@ -285,20 +287,22 @@ the journals of the network stack alike.
   before, first at every start and then after every change of sectors. At a
   start, a permit that is not valid any more is withdrawn first, in place.
 - **With the relay closed, only when it is needed:** once the sector in use is three
-  quarters full, and then within 0.1 s after a reading in which nothing was wrong
+  quarters full, for the journals half full, and then within 0.1 s after a reading in which nothing was wrong
   and the current was at most half of the limit. After 15 s of looking for such a
   moment any current inside the limits is good enough. The network goes on
-  meanwhile. The next request is due 0.8 s later or more, so the plug misses no
+  meanwhile. Each journal has its own 15 s. The next request is due 0.8 s later or more, so the plug misses no
   reading. The button waits up to 0.8 s.
 - **A reading counts only if it shows the closed relay.** The chip reports its last
   complete 400 ms window, so nothing that arrives in the first second after the relay
   closed is used.
 - **Never while a limit is exceeded, a reading is odd or a trip is not stored
   yet.**
-- **If a store needs the erase at once,** because the last quarter was used up within
+- **If a store needs the erase at once,** because the second half was used up within
   seconds, for example by many children that change together, it waits for the next good
-  reading, about a second, at any current inside the limits. After 30 s without one the
-  relay opens with a storage fault, and then the sector is erased.
+  reading, at any current inside the limits. With the slowest erase it is done after
+  at most 1.9 s, or 2.9 s if the relay has just closed; the network waits so long.
+  After 30 s without a good reading the relay opens with a storage fault, and then the
+  sector is erased.
 - **Nothing is reported as stored before it is.** A store waits, or fails.
 
 Under a constant load inside the limits, neither happens with the ordinary traffic of
@@ -391,9 +395,9 @@ load. Simulate the meter:
 2. **Watchdog reset and marks.** The watchdog flag (`0x72` bit 0) is set after a
    watchdog reset only. The scratch registers survive that reset and are zero
    after a power cycle, also after a short one.
-3. **Flash lock.** Stock leaves the chip's lock bits at `0x18`. That covers
-   `0x00000..0xC0000`, so also everything this firmware stores, and nothing here clears
-   it. The plug then reports a storage fault and never closes the relay. Read the
+3. **Flash lock.** Stock locks the whole chip at its start (`0x1C`), and opens
+   only `0xC0000` and above for its own writes (`0x18`). Both cover everything this
+   firmware stores, and nothing here clears it. The plug then reports a storage fault and never closes the relay. Read the
    status register after flashing; it must not lock `0x64000..0x76000`.
    **Flash times.** Measure a page and a sector erase, warm and cold. Then **flash
    interruption.** Cut the power during a trip, a record, the 4 s before a

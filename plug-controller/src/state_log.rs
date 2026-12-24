@@ -356,7 +356,10 @@ impl<F: NorFlash> StateLog<F> {
         self.unread = None;
         // Used up, also by a record that is not whole.
         self.sequence += 1;
-        Ok(Slot::decode(&bytes).and_then(|slot| {
+        // A sector that ignored its erase still holds an older record here.
+        let written =
+            Slot::decode(&bytes).filter(|slot| slot.sequence == self.sequence && !slot.replaced);
+        Ok(written.and_then(|slot| {
             self.state = slot.state;
             self.newest.replace(index)
         }))
@@ -413,7 +416,7 @@ impl<F: NorFlash> StateLog<F> {
     }
 
     /// The slot after the newest record, or the first of the next sector if
-    /// that is ready.
+    /// that is ready. It is erased.
     fn free_slot(&mut self) -> Result<Option<u32>, StorageError> {
         if let Some(newest) = self.newest {
             let sector = newest / Self::SLOTS;
@@ -425,8 +428,15 @@ impl<F: NorFlash> StateLog<F> {
         }
         // The next record starts a new sector, or there is no room for it.
         self.full = !self.room;
+        if !core::mem::replace(&mut self.room, false) {
+            return Ok(None);
+        }
         let next = self.next_sector() * Self::SLOTS;
-        Ok(core::mem::replace(&mut self.room, false).then_some(next))
+        if self.read(next)? == [ERASED; SLOT] {
+            Ok(Some(next))
+        } else {
+            Err(StorageError)
+        }
     }
 
     fn read(&mut self, index: u32) -> Result<[u8; SLOT], StorageError> {

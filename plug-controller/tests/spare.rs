@@ -9,7 +9,8 @@ use bl0942::{Calibration, Link, LinkEvent, Port, PortError};
 use common::*;
 use embedded_storage::nor_flash::NorFlash;
 use zigbee_plug_controller::{
-    ControlService, ENERGY_STEP_UWH, FlashWork, PlugState, StartUp, StateLog, Stored, StoredRelay,
+    ControlService, ENERGY_STEP_UWH, FlashWork, PlugState, Search, StartUp, StateLog, Stored,
+    StoredRelay,
 };
 use zigbee_plug_core::{Fault, ProtectionConfig, Reading, RetainedMark, StartupCause};
 
@@ -42,7 +43,7 @@ fn wait_for(plug: &mut Plug, work: FlashWork) -> (u32, bool) {
     let start_ms = plug.now_ms;
     plug.main_loop = false;
     loop {
-        if plug.service.allows(plug.now_ms, work) {
+        if plug.allows(work) {
             return (plug.now_ms - start_ms, plug.relay_on());
         }
         assert!(plug.now_ms - start_ms < 60_000, "never allowed");
@@ -60,14 +61,14 @@ fn nothing_is_written_or_erased_while_the_meter_answers() {
         plug.run(1_000);
         plug.service.note_meter(true);
         for work in ERASES.into_iter().chain([FlashWork::Page]) {
-            assert!(!plug.service.allows(plug.now_ms, work), "{work:?}");
+            assert!(!plug.allows(work), "{work:?}");
         }
         assert_eq!(
             plug.service.store(plug.now_ms, plug.main_state, true),
             Ok(Stored::MeterAnswers)
         );
         plug.service.note_meter(false);
-        assert!(plug.service.allows(plug.now_ms, FlashWork::Page));
+        assert!(plug.allows(FlashWork::Page));
         assert!(plug.store_now());
     }
 }
@@ -79,12 +80,12 @@ fn an_open_relay_allows_every_erase_once_the_flash_agrees() {
     plug.flash.go_wrong(Glitch::Refused, 0, usize::MAX);
     let _ = plug.command(false);
     for work in ERASES {
-        assert!(!plug.service.allows(plug.now_ms, work), "not withdrawn yet");
+        assert!(!plug.allows(work), "not withdrawn yet");
     }
     plug.flash.recover();
     plug.interrupt();
     for work in ERASES {
-        assert!(plug.service.allows(plug.now_ms, work));
+        assert!(plug.allows(work));
     }
 }
 
@@ -95,9 +96,9 @@ fn a_closed_relay_allows_an_erase_only_right_after_a_reading_and_when_it_is_need
     let mut allowed = Vec::new();
     for _ in 0..200 {
         plug.interrupt();
-        assert!(!plug.service.allows(plug.now_ms, FlashWork::EraseAhead));
-        let soon = plug.service.allows(plug.now_ms, FlashWork::EraseSoon);
-        assert_eq!(soon, plug.service.allows(plug.now_ms, FlashWork::EraseNow));
+        assert!(!plug.allows(FlashWork::EraseAhead));
+        let soon = plug.allows(FlashWork::EraseSoon);
+        assert_eq!(soon, plug.allows(FlashWork::EraseNow));
         if soon {
             allowed.push(plug.now_ms % 1_000);
         }
@@ -122,7 +123,7 @@ fn a_high_load_delays_the_search_for_15_s_but_not_a_waiting_store() {
     }
     for _ in 0..4_000 {
         plug.interrupt();
-        assert!(!plug.service.allows(plug.now_ms, FlashWork::EraseAhead));
+        assert!(!plug.allows(FlashWork::EraseAhead));
     }
 }
 
@@ -143,7 +144,7 @@ fn a_reading_from_before_the_relay_closed_allows_no_erase() {
         let mut first_ms = None;
         for _ in 0..300 {
             for work in [FlashWork::EraseSoon, FlashWork::EraseNow] {
-                if plug.service.allows(plug.now_ms, work) {
+                if plug.allows(work) {
                     first_ms.get_or_insert(plug.now_ms - closed_ms);
                     assert_eq!(work, FlashWork::EraseNow, "a high load");
                 }
@@ -170,7 +171,7 @@ fn a_search_in_the_background_has_no_deadline() {
     plug.run(1_000);
     for _ in 0..10_000 {
         plug.interrupt();
-        assert!(!plug.service.allows(plug.now_ms, FlashWork::EraseSoon));
+        assert!(!plug.allows(FlashWork::EraseSoon));
     }
     assert!(plug.relay_on());
     plug.meter = Meter::Reads(HIGH);
@@ -197,7 +198,7 @@ fn no_erase_happens_while_a_limit_is_exceeded() {
             for _ in 0..waited_ms / 10 {
                 plug.interrupt();
                 if plug.now_ms % 1_000 == 500 {
-                    assert!(!plug.service.allows(plug.now_ms, FlashWork::EraseNow));
+                    assert!(!plug.allows(FlashWork::EraseNow));
                 }
             }
             plug.meter = meter;
@@ -285,7 +286,7 @@ fn a_page_never_costs_a_byte_of_the_meter() {
             assert_ne!(event, LinkEvent::Lost);
             service.note_meter(link.is_waiting());
             due_us = now_us + 10_000;
-        } else if service.allows(now_us / 1_000, FlashWork::Page) {
+        } else if service.allows(now_us / 1_000, FlashWork::Page, &mut Search::new()) {
             pages += 1;
             now_us += PAGE_US;
         }
@@ -448,6 +449,36 @@ fn the_energy_is_exact_after_the_relay_has_opened() {
     }
 }
 
+/// The relay trips while the meter is answering. That answer does not know the
+/// last moment, so a record with it is not the final one.
+#[test]
+fn a_reading_from_before_the_opening_is_not_the_final_energy() {
+    let mut plug = Plug::on_for(LONG);
+    plug.main_loop = false;
+    plug.meter = Meter::Reads(OVERLOAD);
+    // The overload is stored before the trip, so the trip itself is no news.
+    plug.run(3_000);
+    plug.main_pass();
+    while plug.relay_on() {
+        plug.run(10);
+    }
+    assert!(!plug.service.guard().is_measured());
+    // The answer to the last request before the trip.
+    plug.run(1_000);
+    assert!(!plug.service.guard().is_measured());
+    plug.main_state.energy_uwh = 5_000_000;
+    plug.main_state.energy_is_measured = plug.service.guard().is_measured();
+    assert!(plug.store_now());
+    // The next one is about the open relay.
+    plug.run(1_000);
+    assert!(plug.service.guard().is_measured());
+    plug.main_state.energy_uwh = 5_700_000;
+    plug.main_state.energy_is_measured = true;
+    plug.main_loop = true;
+    plug.run(12_000);
+    assert_eq!(plug.service.stored().energy_uwh, 5_700_000);
+}
+
 /// The record at the opening finds no room. The request stays.
 #[test]
 fn the_exact_energy_waits_for_room() {
@@ -546,6 +577,34 @@ fn a_start_that_cannot_withdraw_does_not_erase() {
         ControlService::start(ProtectionConfig::DEFAULT, flash.clone(), cause, 0).unwrap();
     assert_eq!(service.guard().fault(), Some(Fault::Storage));
     assert_eq!(flash.content().erases, remains.flash.erases);
+    assert!(
+        StateLog::open(Flash::new(flash.content()))
+            .unwrap()
+            .state()
+            .restores()
+    );
+
+    // Nor does any other journal, as long as the flash refuses.
+    let mut service = service;
+    let mut search = Search::new();
+    for now_ms in (0..5_000).step_by(10) {
+        for work in ERASES {
+            assert!(
+                !service.allows(now_ms, work, &mut search),
+                "{now_ms} {work:?}"
+            );
+        }
+        assert!(!service.is_secured());
+        let _ = service.tick(now_ms, false);
+        service.secure(now_ms);
+    }
+    flash.recover();
+    service.secure(5_000);
+    let found = StateLog::open(Flash::new(flash.content())).unwrap();
+    assert!(!found.state().restores());
+    for work in ERASES {
+        assert!(service.allows(5_000, work, &mut search));
+    }
 }
 
 /// Stock leaves its lock bits behind. The chip then ignores every write without

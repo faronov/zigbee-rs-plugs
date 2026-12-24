@@ -122,6 +122,8 @@ pub struct SafetyGuard {
     low_load: bool,
     /// A reading has shown the relay as it is now.
     measured: bool,
+    /// The next reading may have been requested before the relay opened.
+    in_flight: bool,
     /// Last moment that was not healthy.
     trouble_ms: u32,
     closed_ms: u32,
@@ -143,6 +145,7 @@ impl SafetyGuard {
             suspect: false,
             low_load: false,
             measured: false,
+            in_flight: false,
             trouble_ms: now_ms,
             closed_ms: now_ms,
         }
@@ -243,7 +246,12 @@ impl SafetyGuard {
         self.last_reading_ms = now_ms;
         self.implausible_readings = 0;
         self.suspect = reading.suspect;
-        self.measured |= !self.relay_on || now_ms.wrapping_sub(self.closed_ms) >= METER_WINDOW_MS;
+        self.measured |= if self.relay_on {
+            now_ms.wrapping_sub(self.closed_ms) >= METER_WINDOW_MS
+        } else {
+            !self.in_flight
+        };
+        self.in_flight = false;
         self.low_load = reading.current_ma <= self.config.max_current_ma >> 1;
         let Some(fault) = self.config.violation(reading) else {
             self.safe_readings = if reading.suspect {
@@ -396,7 +404,10 @@ impl SafetyGuard {
     }
 
     const fn open(&mut self) {
-        self.measured &= !self.relay_on;
+        if self.relay_on {
+            self.measured = false;
+            self.in_flight = true;
+        }
         self.relay_on = false;
         self.closing = None;
     }

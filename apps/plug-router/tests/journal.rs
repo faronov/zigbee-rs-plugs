@@ -9,7 +9,7 @@ use std::rc::Rc;
 use common::{ByteFlash, Flash, GOOD, Glitch, Meter, Nor, Plug, Remains};
 use plug_router_app::{Prepared, SpareSector};
 use zigbee_aps::security::{ApsKeyType, ApsReplayCounter, ApsReplayOrigin};
-use zigbee_plug_controller::{FlashWork, Moments, Sectors};
+use zigbee_plug_controller::{FlashWork, Moments, Search, Sectors};
 use zigbee_plug_core::Reading;
 use zigbee_runtime::child_store::{
     ChildTableJournal, ChildTableStore, PersistentChild, PersistentChildTable,
@@ -40,7 +40,12 @@ impl Door {
 }
 
 impl Moments for Door {
-    fn run<R>(&mut self, work: FlashWork, step: &mut impl FnMut() -> R) -> Option<R> {
+    fn run<R>(
+        &mut self,
+        work: FlashWork,
+        _: &mut Search,
+        step: &mut impl FnMut() -> R,
+    ) -> Option<R> {
         let ahead = matches!(work, FlashWork::EraseAhead | FlashWork::EraseSoon);
         if ahead && self.never_ahead.get() {
             self.refused.borrow_mut().push(work);
@@ -210,7 +215,7 @@ fn a_store_that_needs_an_erase_waits_for_the_moment() {
         .iter()
         .take_while(|work| **work == FlashWork::EraseAhead)
         .count();
-    assert_eq!(ahead, 23, "24 of 32 slots are three quarters");
+    assert_eq!(ahead, 15, "16 of 32 slots are half");
     assert!(
         refused[ahead..]
             .iter()
@@ -337,47 +342,71 @@ fn nothing_is_erased_ahead_on_a_guess() {
     }
 }
 
-/// A plug and its main loop. A refused request lets 10 ms pass, an erase takes
-/// 0.8 s in which nothing else runs.
+/// A plug and its main loop. A refused request lets 10 ms pass. A page takes
+/// 10 ms and an erase 0.8 s, in which nothing else runs.
 #[derive(Clone)]
 struct Heater {
     plug: Rc<RefCell<Plug>>,
     erases: Rc<Cell<u32>>,
-    /// How often the main loop had to wait, and the longest time in one go.
+    /// How often the main loop had to wait.
     waits: Rc<Cell<u32>>,
-    waiting_ms: Rc<Cell<u32>>,
-    longest_ms: Rc<Cell<u32>>,
 }
 
 impl Heater {
+    fn new(plug: Plug) -> Self {
+        Self {
+            plug: Rc::new(RefCell::new(plug)),
+            erases: Rc::default(),
+            waits: Rc::default(),
+        }
+    }
+
     fn interrupt(plug: &mut Plug) {
         plug.interrupt();
         // The answer comes in just before every full second.
         plug.service.note_meter(plug.now_ms % 1_000 >= 930);
     }
+
+    /// Time from the call of a store to its return.
+    fn time<R>(&self, store: impl FnOnce() -> R) -> u32 {
+        let start_ms = self.plug.borrow().now_ms;
+        store();
+        self.plug.borrow().now_ms - start_ms
+    }
 }
 
 impl Moments for Heater {
-    fn run<R>(&mut self, work: FlashWork, step: &mut impl FnMut() -> R) -> Option<R> {
+    fn run<R>(
+        &mut self,
+        work: FlashWork,
+        search: &mut Search,
+        step: &mut impl FnMut() -> R,
+    ) -> Option<R> {
         let plug = &mut *self.plug.borrow_mut();
-        if !plug.service.allows(plug.now_ms, work) {
+        if !plug.service.allows(plug.now_ms, work, search) {
             if work == FlashWork::EraseNow || work == FlashWork::Page {
                 self.waits.set(self.waits.get() + 1);
-                self.waiting_ms.set(self.waiting_ms.get() + 10);
-                self.longest_ms
-                    .set(self.longest_ms.get().max(self.waiting_ms.get()));
                 Self::interrupt(plug);
             }
             return None;
         }
-        self.waiting_ms.set(0);
         let result = step();
-        if work != FlashWork::Page {
+        plug.now_ms += if work == FlashWork::Page {
+            10
+        } else {
             self.erases.set(self.erases.get() + 1);
-            plug.now_ms += 800;
-        }
+            800
+        };
         Some(result)
     }
+}
+
+fn load(current_ma: u32) -> Meter {
+    Meter::Reads(Reading {
+        current_ma,
+        active_power_mw: current_ma as i32 * 230,
+        ..GOOD
+    })
 }
 
 /// Start a plug on these two journals and switch the heater on. It runs without
@@ -386,13 +415,7 @@ impl Moments for Heater {
 fn heat(flashes: [Nor; 2], current_ma: u32, days: u32) -> u32 {
     let mut plug = Remains::new_plug().start();
     plug.run(2_000);
-    let heater = Heater {
-        plug: Rc::new(RefCell::new(plug)),
-        erases: Rc::default(),
-        waits: Rc::default(),
-        waiting_ms: Rc::default(),
-        longest_ms: Rc::default(),
-    };
+    let heater = Heater::new(plug);
     let flashes = flashes.map(Flash::new);
     let sectors = |flash: &Flash| Sectors::new(ByteFlash(flash.clone()), heater.clone());
     let mut security = Prepared::new(SecurityStateJournal::new(sectors(&flashes[0]), 0, SECTOR_B));
@@ -405,11 +428,7 @@ fn heat(flashes: [Nor; 2], current_ma: u32, days: u32) -> u32 {
     assert_eq!(found_table(flashes[1].content()), first_table);
     {
         let plug = &mut *heater.plug.borrow_mut();
-        plug.meter = Meter::Reads(Reading {
-            current_ma,
-            active_power_mw: current_ma as i32 * 230,
-            ..GOOD
-        });
+        plug.meter = load(current_ma);
         let _ = plug.command(true);
         plug.run(1_000 - plug.now_ms % 1_000);
         plug.run(4_000);
@@ -475,34 +494,98 @@ fn no_store_waits_after_a_start_at_any_fill_level() {
     }
 }
 
-/// Many children change at once, faster than the last quarter of a sector
-/// lasts. A store then waits for the next reading, not for a low load.
+/// Many children change at once, faster than half a sector lasts. From the call
+/// to the verified record, with the slowest erase: one reading at most is waited
+/// for, or two if the relay has just closed.
 #[test]
 fn a_burst_waits_for_the_next_reading_at_most() {
-    let mut plug = Plug::on_for(20_000);
-    plug.meter = Meter::Reads(Reading {
-        current_ma: 15_900,
-        active_power_mw: 3_657_000,
-        ..GOOD
-    });
-    plug.run(1_000);
-    let heater = Heater {
-        plug: Rc::new(RefCell::new(plug)),
-        erases: Rc::default(),
-        waits: Rc::default(),
-        waiting_ms: Rc::default(),
-        longest_ms: Rc::default(),
-    };
-    let flash = Flash::new(Nor::new());
-    let sectors = Sectors::new(ByteFlash(flash.clone()), heater.clone());
-    let mut children = Prepared::new(ChildTableJournal::new(sectors, 0, SECTOR_B));
-    for round in 1..200 {
-        children.store(&table(round)).unwrap();
-        children.prepare();
-        assert_eq!(found_table(flash.content()), Some(table(round)));
+    let mut longest = [0, 0];
+    for phase_ms in (0..1_000).step_by(50) {
+        for just_closed in [false, true] {
+            let mut plug = Plug::on_for(20_000);
+            plug.meter = load(15_900);
+            plug.run(1_000);
+            let heater = Heater::new(plug);
+            let flash = Flash::new(Nor::new());
+            let sectors = Sectors::new(ByteFlash(flash.clone()), heater.clone());
+            let mut children = Prepared::new(ChildTableJournal::new(sectors, 0, SECTOR_B));
+            for round in 1..40 {
+                if just_closed {
+                    let plug = &mut *heater.plug.borrow_mut();
+                    let _ = plug.command(false);
+                    plug.run(5_000 + phase_ms);
+                    let _ = plug.command(true);
+                    while !plug.relay_on() {
+                        plug.run(10);
+                    }
+                } else {
+                    heater.plug.borrow_mut().run(phase_ms % 70);
+                }
+                let took_ms = heater.time(|| children.store(&table(round)).unwrap());
+                longest[usize::from(just_closed)] = longest[usize::from(just_closed)].max(took_ms);
+                assert_eq!(found_table(flash.content()), Some(table(round)));
+            }
+            assert!(heater.erases.get() > 3);
+            assert!(heater.plug.borrow().relay_on());
+        }
     }
-    assert!(heater.erases.get() > 20);
-    let longest_ms = heater.longest_ms.get();
-    assert!((1..=1_100).contains(&longest_ms), "{longest_ms}");
-    assert!(heater.plug.borrow().relay_on());
+    // As in docs/safety.md.
+    assert!((1_600..=1_900).contains(&longest[0]), "{longest:?}");
+    assert!((2_600..=2_900).contains(&longest[1]), "{longest:?}");
+}
+
+/// The network fills a sector every ten seconds at 12 A, hours on end. The plug
+/// state still finds its moments, and so do the children.
+#[test]
+fn a_busy_journal_does_not_starve_the_others() {
+    let mut plug = Remains::new_plug().start();
+    plug.run(2_000);
+    let heater = Heater::new(plug);
+    let flashes = [Flash::new(Nor::new()), Flash::new(Nor::new())];
+    let sectors = |flash: &Flash| Sectors::new(ByteFlash(flash.clone()), heater.clone());
+    let mut security = Prepared::new(SecurityStateJournal::new(sectors(&flashes[0]), 0, SECTOR_B));
+    let mut children = Prepared::new(ChildTableJournal::new(sectors(&flashes[1]), 0, SECTOR_B));
+    security.locate();
+    children.locate();
+    {
+        let plug = &mut *heater.plug.borrow_mut();
+        plug.meter = load(12_000);
+        let _ = plug.command(true);
+        plug.run(6_000);
+        assert!(plug.relay_on());
+        plug.flash.0.borrow_mut().erases = 0;
+    }
+    let mut limit = 0;
+    let mut behind_uwh = 0;
+    for second in 0..4 * 3_600 {
+        for _ in 0..3 {
+            limit += 1;
+            security.store(&state(limit)).unwrap();
+        }
+        if second % 120 == 0 {
+            children.store(&table(second as u16 + 1)).unwrap();
+        }
+        // The main loop goes round every 50 ms until the next second is over.
+        let now_s = heater.plug.borrow().now_ms / 1_000;
+        while heater.plug.borrow().now_ms / 1_000 == now_s {
+            {
+                let plug = &mut *heater.plug.borrow_mut();
+                for _ in 0..5 {
+                    Heater::interrupt(plug);
+                }
+                plug.main_pass();
+            }
+            security.prepare();
+            children.prepare();
+        }
+        let plug = &mut *heater.plug.borrow_mut();
+        plug.main_state.energy_uwh = u64::from(plug.now_ms) * 2_760_000 / 3_600;
+        behind_uwh = behind_uwh.max(plug.main_state.energy_uwh - plug.service.stored().energy_uwh);
+        assert!(plug.relay_on(), "{:?}", plug.service.guard().fault());
+    }
+    assert_eq!(found(flashes[0].content()).0, limit);
+    // Every 27 minutes; a full log would fall behind without end.
+    let erases = heater.plug.borrow().flash.content().erases;
+    assert!((7..=10).contains(&erases), "{erases}");
+    assert!(behind_uwh < 40_000_000, "{behind_uwh}");
 }

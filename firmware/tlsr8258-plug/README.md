@@ -134,8 +134,8 @@ gates. They are build evidence, not release identifiers or hardware proof.
 
 | Product | Image | Headroom to `0x64000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
 |---|---:|---:|---:|---:|---:|
-| `tz3000-w0qqde0g` | 311,912 B | 97,688 B | 3,268 B | 38,540 B | **1,332 B** |
-| `tz3000-gjnozsaz-1m` | 311,912 B | 97,688 B | 3,268 B | 38,540 B | **1,332 B** |
+| `tz3000-w0qqde0g` | 312,184 B | 97,416 B | 3,268 B | 38,556 B | **1,316 B** |
+| `tz3000-gjnozsaz-1m` | 312,184 B | 97,416 B | 3,268 B | 38,556 B | **1,316 B** |
 
 Static RAM counts from `0x840000` and includes the RAM code, the 2,304 B
 instruction cache, all long-lived objects and the radio DMA buffers. Above it

@@ -62,6 +62,19 @@ pub enum FlashWork {
     EraseNow,
 }
 
+/// Since when one journal looks for a moment for its [`FlashWork::EraseSoon`].
+/// Each has its own, so that a busy one cannot keep the others waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Search {
+    since_ms: Option<u32>,
+}
+
+impl Search {
+    pub const fn new() -> Self {
+        Self { since_ms: None }
+    }
+}
+
 /// What became of [`ControlService::store`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -120,8 +133,8 @@ pub struct ControlService<F> {
     unsecured_ms: Option<u32>,
     /// A request to the meter is not answered yet.
     meter_answers: bool,
-    /// Since when a [`FlashWork::EraseSoon`] looks for a moment.
-    erase_sought_ms: Option<u32>,
+    /// See [`Search`]. This one is for the plug state.
+    search: Search,
     /// Since when a [`FlashWork::EraseNow`] keeps the main loop waiting.
     erase_waits_ms: Option<u32>,
 }
@@ -191,9 +204,11 @@ impl<F: NorFlash> ControlService<F> {
             log,
             stored_ms: now_ms.wrapping_sub(ORDINARY_INTERVAL_MS),
             energy_due: false,
-            unsecured_ms: None,
+            // Then no journal erases anything until the interrupt has
+            // withdrawn what may not be found.
+            unsecured_ms: (!is_stored).then_some(now_ms),
             meter_answers: false,
-            erase_sought_ms: None,
+            search: Search::new(),
             erase_waits_ms: None,
         })
     }
@@ -302,11 +317,11 @@ impl<F: NorFlash> ControlService<F> {
     /// [`FlashWork::EraseNow`] at once: the network waits for it. A limit that is
     /// exceeded never lets an erase through: the relay opens first. If
     /// [`FlashWork::EraseNow`] finds no moment in 30 s, the relay opens for it.
-    pub fn allows(&mut self, now_ms: u32, work: FlashWork) -> bool {
+    pub fn allows(&mut self, now_ms: u32, work: FlashWork, search: &mut Search) -> bool {
         let any_load = match work {
             FlashWork::EraseNow => true,
             FlashWork::EraseSoon => {
-                now_ms.wrapping_sub(*self.erase_sought_ms.get_or_insert(now_ms))
+                now_ms.wrapping_sub(*search.since_ms.get_or_insert(now_ms))
                     >= ERASE_LOW_LOAD_WAIT_MS
             }
             FlashWork::Page | FlashWork::EraseAhead => false,
@@ -330,7 +345,7 @@ impl<F: NorFlash> ControlService<F> {
                 true
             };
         if allowed {
-            self.erase_sought_ms = None;
+            search.since_ms = None;
             self.erase_waits_ms = None;
         } else if waited_ms >= ERASE_WAIT_MS && self.guard.relay_on() {
             self.guard.latch(Fault::Storage);
@@ -353,7 +368,10 @@ impl<F: NorFlash> ControlService<F> {
         } else {
             FlashWork::EraseAhead
         };
-        if !self.allows(now_ms, work) {
+        let mut search = self.search;
+        let allowed = self.allows(now_ms, work, &mut search);
+        self.search = search;
+        if !allowed {
             return Ok(false);
         }
         if let Err(error) = self.log.make_room() {

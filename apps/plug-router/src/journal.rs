@@ -1,7 +1,7 @@
 //! The journals of the network stack, on sectors that are erased ahead of time.
 
 use embedded_storage::nor_flash::NorFlash;
-use zigbee_plug_controller::{FlashWork, Moments, Sectors};
+use zigbee_plug_controller::{FlashWork, Moments, Search, Sectors};
 #[cfg(feature = "router")]
 use zigbee_runtime::child_store::{
     ChildStoreError, ChildTableJournal, ChildTableStore, PersistentChildTable, RamChildTableStore,
@@ -29,9 +29,14 @@ impl SpareSector for RamChildTableStore {}
 pub struct AllowedMoments<L>(pub L);
 
 impl<L: LocalControl> Moments for AllowedMoments<L> {
-    fn run<R>(&mut self, work: FlashWork, step: &mut impl FnMut() -> R) -> Option<R> {
+    fn run<R>(
+        &mut self,
+        work: FlashWork,
+        search: &mut Search,
+        step: &mut impl FnMut() -> R,
+    ) -> Option<R> {
         self.0
-            .with_control(|control, now_ms| control.allows(now_ms, work).then(step))
+            .with_control(|control, now_ms| control.allows(now_ms, work, search).then(step))
     }
 }
 

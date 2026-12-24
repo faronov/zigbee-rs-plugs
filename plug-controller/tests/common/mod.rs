@@ -8,7 +8,9 @@ use std::rc::Rc;
 use embedded_storage::nor_flash::{
     ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
 };
-use zigbee_plug_controller::{ControlService, MainLoopState, Outputs, StartUp, Stored};
+use zigbee_plug_controller::{
+    ControlService, FlashWork, MainLoopState, Outputs, Search, StartUp, Stored,
+};
 use zigbee_plug_core::{Fault, ProtectionConfig, Reading, RetainedMark};
 
 pub const SECTOR: usize = 4096;
@@ -49,6 +51,10 @@ pub struct Nor {
     /// Calls so far, and those that go wrong.
     pub calls: usize,
     pub glitch: Option<(Range<usize>, Glitch)>,
+    /// This sector ignores every erase and write without a word.
+    pub stuck: Option<usize>,
+    /// So many more reads of it look erased.
+    pub blank_reads: usize,
 }
 
 impl Nor {
@@ -66,6 +72,8 @@ impl Nor {
             writes: 0,
             calls: 0,
             glitch: None,
+            stuck: None,
+            blank_reads: 0,
         }
     }
 
@@ -140,6 +148,10 @@ impl ReadNorFlash for Flash {
         }
         let start = offset as usize;
         bytes.copy_from_slice(&nor.bytes[start..start + bytes.len()]);
+        if nor.stuck == Some(start / SECTOR) && nor.blank_reads > 0 {
+            nor.blank_reads -= 1;
+            bytes.fill(0xFF);
+        }
         Ok(())
     }
 
@@ -161,6 +173,9 @@ impl NorFlash for Flash {
         }
         nor.erases += 1;
         nor.wear[from as usize / SECTOR] += 1;
+        if nor.stuck == Some(from as usize / SECTOR) {
+            return Ok(());
+        }
         if matches!(nor.glitch(), Some(Glitch::Locked)) {
             return Ok(());
         }
@@ -185,6 +200,9 @@ impl Flash {
         assert!(is_on_the_stack(bytes), "the source is not in SRAM");
         let nor = &mut *self.0.borrow_mut();
         nor.writes += 1;
+        if nor.stuck == Some(offset as usize / SECTOR) {
+            return Ok(());
+        }
         if nor.steps_left == 0 {
             return Err(PowerCut);
         }
@@ -300,6 +318,9 @@ pub struct Plug {
     pub mark: [u8; 2],
     pub outputs: Outputs,
     pub pressed: bool,
+    pub search: Search,
+    /// Full second of the last reading.
+    read_s: u32,
 }
 
 /// What a plug leaves for its next life.
@@ -360,7 +381,14 @@ impl Plug {
                 clean: false,
             },
             pressed: false,
+            search: Search::new(),
+            read_s: 0,
         }
+    }
+
+    /// Ask for the only journal of this plug.
+    pub fn allows(&mut self, work: FlashWork) -> bool {
+        self.service.allows(self.now_ms, work, &mut self.search)
     }
 
     pub fn relay_on(&self) -> bool {
@@ -369,7 +397,8 @@ impl Plug {
 
     pub fn interrupt(&mut self) {
         self.now_ms += 10;
-        if self.now_ms.is_multiple_of(1_000) {
+        if self.now_ms / 1_000 != self.read_s {
+            self.read_s = self.now_ms / 1_000;
             let guard = self.service.guard_mut();
             match self.meter {
                 Meter::Reads(reading) => guard.on_reading(self.now_ms, reading),
