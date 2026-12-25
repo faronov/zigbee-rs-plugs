@@ -8,7 +8,7 @@
 > supply. See [docs/safety.md](docs/safety.md).
 
 Pure-Rust, heap-free smart-plug products built on
-[`zigbee-rs@37a9ea6`](https://github.com/faronov/zigbee-rs/tree/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6).
+[`zigbee-rs@f23c5dd`](https://github.com/faronov/zigbee-rs/tree/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce).
 
 The repository is the plug side of the core's cross-platform application
 model. It keeps application/profile behavior, product policy,
@@ -126,7 +126,7 @@ docs/                   architecture, hardware, evidence, and safety
 ## Development checkout
 
 The manifests pin every core/HAL dependency to immutable `zigbee-rs` commit
-[`37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6`](https://github.com/faronov/zigbee-rs/commit/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6).
+[`f23c5dd2c9b593df7303751a8bf2d62a52ad37ce`](https://github.com/faronov/zigbee-rs/commit/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce).
 Cargo fetches that revision directly; an adjacent core checkout is not
 required. Only `firmware/tuya-return` stays at the revisions it was rehearsed with.
 
@@ -160,7 +160,7 @@ The two firmware roots are validated separately:
   ```
 
 Development links in these documents intentionally target the reviewed
-[`37a9ea6`](https://github.com/faronov/zigbee-rs/tree/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6)
+[`f23c5dd`](https://github.com/faronov/zigbee-rs/tree/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce)
 core revision.
 Read [docs/safety.md](docs/safety.md) before connecting any programmer or
 load. Hardware and protocol provenance is listed in

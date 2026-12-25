@@ -92,7 +92,7 @@ Their only difference is the statically selected network frontend.
 ### `PlugRouterApp`
 
 `PlugRouterApp` wraps
-[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6/apps/router/src/app.rs).
+[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce/apps/router/src/app.rs).
 It requires:
 
 - a `ParentMacDriver`;
@@ -105,7 +105,7 @@ before parent service begins. The TLSR8258 products use this composition.
 ### `AlwaysOnEndDevicePlugApp`
 
 `AlwaysOnEndDevicePlugApp` wraps
-[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6/apps/router/src/app.rs).
+[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce/apps/router/src/app.rs).
 It needs only `MacDriver`, and its role is statically
 `zigbee_runtime::role::EndDevice`.
 
@@ -364,7 +364,7 @@ and electrical validation.
 ## Core revision
 
 Every manifest pins the same immutable core commit,
-[`37a9ea6`](https://github.com/faronov/zigbee-rs/tree/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6),
+[`f23c5dd`](https://github.com/faronov/zigbee-rs/tree/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce),
 except `firmware/tuya-return`. That loader keeps the core and the board crate it was
 rehearsed with, because only that image may be sent; a new HAL changes its bytes even
 where the loader does not use what is new.

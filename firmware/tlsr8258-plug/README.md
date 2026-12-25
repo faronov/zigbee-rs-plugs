@@ -35,7 +35,7 @@ explicitly enable parent capability.
 ## Required core revision and toolchain
 
 The manifests fetch the core crates from immutable `zigbee-rs` revision
-[`37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6`](https://github.com/faronov/zigbee-rs/tree/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6);
+[`f23c5dd2c9b593df7303751a8bf2d62a52ad37ce`](https://github.com/faronov/zigbee-rs/tree/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce);
 no adjacent checkout is required.
 
 Firmware builds require the modern-tc32
@@ -128,14 +128,14 @@ replace the stock bootloader.
 
 ## Current measured builds
 
-Local measurements of 2026-12-24 with zigbee-rs core `37a9ea6`,
+Local measurements of 2026-12-25 with zigbee-rs core `f23c5dd`,
 `tc32-1.98.1-20261003-31a272` and LLVM tail merging. Every entry passed all
 gates. They are build evidence, not release identifiers or hardware proof.
 
 | Product | Image | Headroom to `0x64000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
 |---|---:|---:|---:|---:|---:|
-| `tz3000-w0qqde0g` | 343,604 B | 65,996 B | 3,412 B | 39,440 B | **432 B** |
-| `tz3000-gjnozsaz-1m` | 343,604 B | 65,996 B | 3,412 B | 39,440 B | **432 B** |
+| `tz3000-w0qqde0g` | 343,676 B | 65,924 B | 3,412 B | 39,448 B | **424 B** |
+| `tz3000-gjnozsaz-1m` | 343,676 B | 65,924 B | 3,412 B | 39,448 B | **424 B** |
 
 Static RAM counts from `0x840000` and includes the RAM code, the 2,304 B
 instruction cache, all long-lived objects and the radio DMA buffers. Above it
