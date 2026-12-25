@@ -42,25 +42,25 @@ zigbee-plug-hardware = { path = "plug-hardware" }
 zigbee-plug-profile = { path = "zigbee-plug-profile" }
 zigbee-plug-storage = { path = "plug-storage" }
 embedded-storage = "0.3"
-efr32s2-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
+efr32s2-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
 heapless = "0.9"
-router-app = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6", default-features = false }
+router-app = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce", default-features = false }
 static_cell = "2"
-tlsr8258-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
-tlsr8258-rt = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
+tlsr8258-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
+tlsr8258-rt = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
 # Shared application/profile crates only need the platform-neutral trait.
 # Each standalone firmware root selects exactly its own backend/AES features.
-zigbee-gp = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
-zigbee-mac = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
-zigbee-nwk = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
-zigbee-aps = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
-zigbee-crypto = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
+zigbee-gp = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
+zigbee-mac = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
+zigbee-nwk = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
+zigbee-aps = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
+zigbee-crypto = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
 # Shared crates stay role-neutral. Parent firmware enables `router` through
 # `plug-router-app/router`; the EFR32 proof therefore carries no routing,
 # parent, or child-table capacities.
-zigbee-runtime = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6", default-features = false }
-zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
-zigbee-zcl = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6", default-features = false }
+zigbee-runtime = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce", default-features = false }
+zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
+zigbee-zcl = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

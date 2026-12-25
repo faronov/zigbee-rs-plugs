@@ -38,9 +38,9 @@ The locked release build and verifier currently report:
 
 | Measurement | Value |
 |---|---:|
-| Flash payload / linked span | 227,296 B / 227,300 B |
+| Flash payload / linked span | 227,104 B / 227,104 B |
 | Application region | 475,136 B (`0x4000..0x78000`) |
-| Flash headroom before application journal | 247,836 B |
+| Flash headroom before application journal | 248,032 B |
 | Static RAM (`data+bss`) | 20,812 B |
 | Static RAM headroom before accounting for stack | 44,724 B |
 

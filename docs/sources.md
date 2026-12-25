@@ -15,9 +15,9 @@ boundaries.
 - EFR32 proof product/layout:
   [`products/plug-efr32-proof`](../products/plug-efr32-proof/).
 - Core router frontend:
-  [`apps/router@37a9ea6`](https://github.com/faronov/zigbee-rs/tree/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6/apps/router).
+  [`apps/router@f23c5dd`](https://github.com/faronov/zigbee-rs/tree/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce/apps/router).
 - Core runtime, EFR32/TLSR8258 HALs, and MAC backends:
-  [`faronov/zigbee-rs@37a9ea6`](https://github.com/faronov/zigbee-rs/tree/37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6).
+  [`faronov/zigbee-rs@f23c5dd`](https://github.com/faronov/zigbee-rs/tree/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce).
 
 The manifests pin this exact core revision as a Git dependency.
 

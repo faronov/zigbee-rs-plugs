@@ -36,7 +36,7 @@ tz3000-w0qqde0g = ["dep:tz3000-w0qqde0g"]
 # endpoint 1 and the Green Power endpoint 242. No routing capacity.
 # `plug-router-app/green-power` adds the Green Power Proxy Basic.
 # Every stack/HAL dependency is pinned to the reviewed core migration commit.
-zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
+zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
 # `default-features = false` on both `zigbee-zcl` and `zigbee-runtime`
 # drops the upstream `float32`/`float64` ZCL codec (unused by any smart-plug
 # cluster — all electrical/metering attributes are integer-scaled) and
@@ -44,14 +44,14 @@ zigbee-types = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea
 # `examples/telink-tlsr8258-router` wiring. `constrained-memory` is
 # deliberately NOT enabled: this is a mains-powered parent router, and no
 # child/route/neighbour table may be shrunk to save flash.
-zigbee-zcl = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6", default-features = false, features = ["constrained-memory"] }
-zigbee-mac = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6", features = ["tlsr8258", "hardware-aes"] }
-zigbee-runtime = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6", default-features = false, features = ["router", "compact-endpoints"] }
-router-app = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6", features = ["router"] }
+zigbee-zcl = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce", default-features = false, features = ["constrained-memory"] }
+zigbee-mac = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce", features = ["tlsr8258", "hardware-aes"] }
+zigbee-runtime = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce", default-features = false, features = ["router", "compact-endpoints"] }
+router-app = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce", features = ["router"] }
 
 # Platform.
-tlsr8258-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
-tlsr8258-rt = { git = "https://github.com/faronov/zigbee-rs.git", rev = "37a9ea6dc5e18b3630ff549c082e1fb5b05e48d6" }
+tlsr8258-hal = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
+tlsr8258-rt = { git = "https://github.com/faronov/zigbee-rs.git", rev = "f23c5dd2c9b593df7303751a8bf2d62a52ad37ce" }
 
 # Application/profile (shared, generic — no product/board knowledge).
 zigbee-plug-core = { path = "../../plug-core" }
