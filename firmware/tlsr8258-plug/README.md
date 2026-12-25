@@ -4,8 +4,10 @@
 product feature.
 
 **Experimental:** every product compiles, links, and passes the repository's
-post-link gates. No image from this crate has run on physical TLSR8258 plug
-hardware. The build helper has no flashing command.
+post-link gates. No image from this crate has run in a plug. A test build ran on
+one bare TLSR8258 module at 3.3 V, without meter and relay; see
+[what ran and what did not](../../docs/safety.md#what-ran-on-hardware). The build
+helper has no flashing command.
 
 ## Shared application composition
 
@@ -235,8 +237,8 @@ The linked-image gate proves that every product image contains:
 routines call into flash, if less than 4 KiB separates static RAM from the
 stack guard, or if a statically analyzed call chain outgrows its budget. The
 worst chain is 13,848 B of the 20,480 B stack, and 572 B of the 1 KiB interrupt
-stack, including the flash voltage guard. This is a static bound; no
-stack-paint measurement exists.
+stack, including the flash voltage guard. This is a static bound. On a module
+without a meter 10,720 B and 516 B were used in 6.5 hours.
 
 It proves that the image omits:
 
@@ -250,7 +252,8 @@ flash-voltage guard. Startup fails closed if the declared capacity, JEDEC
 geometry, ADC calibration, hardware AES installation, storage construction,
 or factory identity path fails.
 
-These are still open hardware gates for both products:
+These hardware gates are open for both products. The run on a module closes none
+of them for a plug; it covers parts of 3 and 5 to 8, without a load:
 
 1. preserve and inspect the exact stock flash;
 2. verify live JEDEC geometry and PC5's electrical connection;

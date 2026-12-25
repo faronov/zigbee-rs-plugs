@@ -409,11 +409,45 @@ The plug uses only the factory EUI-64, read twice with the same result. If
 that fails it stops with the relay off and leaves the network state alone.
 Falling back to another address would make the plug discard its network.
 
+## What ran on hardware
+
+On 2026-12-25 a test build of `tz3000-w0qqde0g` ran on **one bare TLSR8258 module
+at 3.3 V**: no plug, no meter, no relay, no load. The build added measuring points
+and a filter for the test network. The published images themselves did not run.
+
+| Ran on the module | Result |
+|---|---|
+| Locked flash chip | opened once, a second start wrote nothing; the driver refused every address outside `0x64000..0x76000` |
+| Erase and page write, at room temperature | 61 to 65 ms and 2.7 ms |
+| Stored state over about 300 resets by the reset pin | always valid, no counter went back; only one reset cut an erase and two cut a record |
+| Main loop and interrupt stopped | the watchdog restarted the chip, relay output off |
+| Join, commands, restart, factory reset by the button input, joining again | work |
+| On without a meter | back to off after 10 s; the relay output never switched on |
+| Green Power proxy | forwards, and never before the counter is stored |
+| 6.5 hours in a network | no restart, no error |
+| Control interrupt | runs for up to 0.7 ms; longest gap 76 ms, during an erase |
+| Stacks | 10,720 of 20,480 B and 516 of 1,024 B used |
+
+**Not shown by this run:**
+
+- **the meter:** the BL0942 link, its plausibility checks and its calibration;
+- **the protection:** no limit was ever exceeded, nothing ever tripped;
+- **a closed relay:** and so also an erase or a hang while a load is on;
+- **mains:** and any real plug board, relay, LED or button;
+- **a real power cut**, a sagging or low supply. The reset pin leaves the flash its
+  supply, so it finishes an erase;
+- short pulses on the relay output: it was read every 20 ms only. During a reset
+  the pin is not driven, for up to 25 ms in these readings;
+- cold and heat, another maker's flash chip, lost acknowledgements, and a child
+  device behind the plug.
+
 ## Before mains
 
 **Do not use these images on mains power yet.** The reviews found no open defect
-that forbids an isolated 3.3 V bench, but everything below is unproven. Host tests
-and build gates do not replace it.
+that forbids an isolated 3.3 V bench. Of the list below, the run above covers only
+the lock (3) and the erase times at room temperature (3), the watchdog restart
+without a load (2) and the interrupt's times without a meter (4). Host tests and
+build gates do not replace the rest.
 
 On the bench, with an isolated current-limited 3.3 V supply, no mains and no
 load. Simulate the meter:
@@ -459,7 +493,8 @@ Then with a real BL0942, by a competent person and with calibrated instruments:
 
 Requirements from the static study of the stock firmware (2026-12-23), and what
 these images do. "Present" means implemented and built, with host tests where
-the behaviour is not hardware access. Nothing here is proven on hardware.
+the behaviour is not hardware access. On hardware only the parts named in
+[What ran on hardware](#what-ran-on-hardware) were seen, all without a load.
 
 | Requirement | State | Detail |
 |---|---|---|
