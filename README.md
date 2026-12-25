@@ -2,10 +2,11 @@
 
 > [!WARNING]
 > **Experimental: do not connect a plug running this firmware to mains power.**
-> It has never run on real hardware. The current and voltage protection has only
-> been tested in simulation, and there are open points to close first. Use it
-> only on an opened plug, disconnected from mains, on an isolated 3.3 V bench
-> supply. See [docs/safety.md](docs/safety.md).
+> It has never run in a plug. A test build ran on one bare TLSR8258 module at
+> 3.3 V, without a meter: the relay output never switched on, and the current and
+> voltage protection has only been tested in simulation. Use it only on an opened
+> plug, disconnected from mains, on an isolated 3.3 V bench supply. See
+> [what ran and what did not](docs/safety.md#what-ran-on-hardware).
 
 Pure-Rust, heap-free smart-plug products built on
 [`zigbee-rs@f23c5dd`](https://github.com/faronov/zigbee-rs/tree/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce).
@@ -66,7 +67,7 @@ coordinator Leave/Remove the plug stays dark until the button is held. Details:
 
 | Target | Role | Validation reached | Not proven |
 |---|---|---|---|
-| Two TLSR8258 plug products | Child-capable parent `Router` | Host tests plus tc32 compile, link, layout, symbol, AES-backend, static-stack, and size gates | Any physical plug operation |
+| Two TLSR8258 plug products | Child-capable parent `Router` | Host tests plus tc32 compile, link, layout, symbol, AES-backend, static-stack, and size gates; a test build ran on one module at 3.3 V ([details](docs/safety.md#what-ran-on-hardware)) | Meter, protection, a closed relay, mains, real power cuts, any plug |
 | EFR32MG21 BRD4181A proof | Always-on `EndDevice`, no routing/children | Host tests plus locked ARM release build and ELF/source/layout verifier | GPIO, flash, radio, commissioning, reset, safety, metering, or long-duration behavior on hardware |
 
 The EFR32 target is a **relay-only portability proof**. Its PC3/EXP10 signal is
