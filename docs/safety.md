@@ -132,6 +132,10 @@ another press or command. The setting is `StartUpOnOff`; without a mention it is
 | Watchdog reset, setting off | stays open |
 | Third watchdog reset without an hour of healthy running between | stays open, fault |
 
+"Stays open" after a restart means that the plug does not close the relay by
+itself. The button or a command closes it as usual; after a fault the button has to
+clear it first.
+
 Every "closes" needs three readings in a row inside the limits, the last not
 older than three seconds. A lost answer starts the row again. After a restart
 the plug waits for them for up to 10 minutes, so a grid that returns weak does
@@ -385,17 +389,19 @@ A meter that never answers does not cause resets. The relay stays open, the
 fault LED is on, and the plug keeps routing.
 
 A fatal error (panic, storage or stack failure) opens the relay, sets the
-retained mark to "not clean" and lets the watchdog restart the chip after 4 s.
-Because of the mark the relay stays open, whatever is stored, and the restart
-stores that before anything else. If the flash refuses, the relay stays open and
-the interrupt keeps trying; the main loop then runs into the same error, and the
-plug restarts until the flash works. If the main loop ends with an error, nothing
-closes the relay any more, not even the button, and the plug first waits until
-the permit is withdrawn. So a power cut during these 4 s does not close the relay
-either, whatever the setting. That includes a record that was written but could not be
-verified. A panic cannot wait; there the last verified record stays until the
-restart. The third restart without an hour of healthy
-running latches a fault. Nothing is written in the error handler itself.
+retained mark to "not clean" and lets the watchdog restart the chip. Because of
+the mark the relay stays open, whatever is stored, and the restart stores that
+before anything else. If the flash refuses, the relay stays open and the
+interrupt keeps trying; the main loop then runs into the same error, and the
+plug restarts until the flash works. If the main loop ends with an error,
+nothing closes the relay any more, not even the button. The plug waits until the
+permit is withdrawn, then 30 s with the receiver off, and restarts
+([order](architecture.md#end-after-an-error)). So a power cut in that time does
+not close the relay either, whatever the setting. That includes a record that
+was written but could not be verified. A panic cannot wait: it restarts after 4
+s, and the last verified record stays until the restart. The third restart
+without an hour of healthy running latches a fault. Nothing is written in the
+error handler itself.
 
 One case is left: the flash refuses to store an Off, and the power fails before a
 later attempt succeeds. If the flash then works again, the old record closes the
@@ -414,6 +420,11 @@ Falling back to another address would make the plug discard its network.
 On 2026-12-25 a test build of `tz3000-w0qqde0g` ran on **one bare TLSR8258 module
 at 3.3 V**: no plug, no meter, no relay, no load. The build added measuring points
 and a filter for the test network. The published images themselves did not run.
+It had zigbee-rs core `f23c5dd`. With the core pinned now the plug has not run.
+
+On 2026-12-27 the core's own router example, not the plug, ran on the same module.
+After an error its receiver was silent for the pause of 30 s, three times in a row,
+and the retained mark survived the software reset.
 
 | Ran on the module | Result |
 |---|---|
@@ -503,7 +514,7 @@ the behaviour is not hardware access. On hardware only the parts named in
 | Restore only after a valid pin configuration | not applicable | pins are fixed per product; needed before any wireless installation |
 | Over-current at 16 A or less, latched, no retry | present | asserted at compile time for every product; survives a power cycle |
 | Relay off when the meter is silent or contradicts itself | present | 10 s, or three to eight readings, see above |
-| Relay off on a fatal error | present | restarts with the relay open |
+| Relay off on a fatal error | present | first of all, before the pause of 30 s; restarts with the relay open |
 | Watchdog fed only after metering and protection | present | see above |
 | Voltage limits | different | fixed at 180 V and 260 V; stock uses 85 V and 260 or 265 V |
 | Limits adjustable within safe bounds | left out | they are fixed on purpose |

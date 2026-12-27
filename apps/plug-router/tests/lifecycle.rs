@@ -16,13 +16,13 @@ use plug_router_app::{
 };
 use router_app::{
     AlwaysOnEndDeviceApp, DiagnosticEvent, Diagnostics, NoDiagnostics, NoSupervisor, NodeArchetype,
-    ParentRouterApp, PersistentChildren, RouterParts, RouterPolicy, RouterStatus,
+    ParentRouterApp, PersistentChildren, RouterParts, RouterPolicy, RouterStatus, Supervisor,
 };
 use zigbee_aps::PROFILE_HOME_AUTOMATION;
 use zigbee_aps::frames::{ApsDeliveryMode, ApsFrameControl, ApsFrameType, ApsHeader};
-use zigbee_mac::PlatformServices;
 use zigbee_mac::mock::MockMac;
 use zigbee_mac::primitives::{MacFrame, McpsDataIndication};
+use zigbee_mac::{MacDriver, PibAttribute, PibValue, PlatformServices};
 use zigbee_nwk::DeviceType;
 use zigbee_nwk::frames::{NwkFrameControl, NwkFrameType, NwkHeader};
 use zigbee_nwk::security::{NwkSecurity, NwkSecurityHeader};
@@ -194,6 +194,8 @@ struct World {
     meter_answers: Range<u32>,
     outputs: Outputs,
     diagnostics: Vec<DiagnosticEvent>,
+    /// Someone presses the button all the time.
+    keeps_pressing: bool,
 }
 
 #[derive(Clone)]
@@ -230,6 +232,7 @@ impl Shared {
                 clean: false,
             },
             diagnostics: Vec::new(),
+            keeps_pressing: false,
         };
         Self {
             world: Rc::new(RefCell::new(world)),
@@ -357,10 +360,42 @@ impl PlugClock for Shared {
     }
 }
 
+/// The router waits in slices of its receive window.
+const PAUSE_SLICE_MS: u32 = 20;
+
+/// The interrupt goes on while the router waits before it resets.
+impl Supervisor for Shared {
+    fn heartbeat(&mut self) {
+        if !self.happened("receiver-off") {
+            return;
+        }
+        self.log("pause");
+        {
+            let world = &mut *self.world.borrow_mut();
+            // A short press every second.
+            world.pressed = world.keeps_pressing && world.now_ms % 1_000 < 300;
+        }
+        self.run(PAUSE_SLICE_MS);
+    }
+
+    fn max_wait_ms(&self) -> Option<u32> {
+        None
+    }
+
+    fn reset(&mut self) -> ! {
+        self.log("reset");
+        panic!("reset")
+    }
+}
+
 /// Captures the shared router's own lifecycle diagnostics so tests observe
 /// commissioning decisions instead of inferring them from store traffic.
 impl Diagnostics for Shared {
     fn record(&mut self, event: DiagnosticEvent) {
+        if matches!(event, DiagnosticEvent::Fatal(_)) {
+            // The router's own end begins: its receiver goes off next.
+            self.log("receiver-off");
+        }
         self.world.borrow_mut().diagnostics.push(event);
     }
 }
@@ -669,7 +704,7 @@ fn mgmt_leave_frame(remove_children: bool, rejoin: bool) -> MacFrame {
 }
 
 type TestApp<'a, S, C> =
-    PlugRouterApp<'a, MockMac, S, C, Shared, NoSupervisor, Shared, TestMeter, Shared>;
+    PlugRouterApp<'a, MockMac, S, C, Shared, Shared, Shared, TestMeter, Shared>;
 
 fn start<'a, S, C>(
     device: &'a mut ZigbeeDevice<MockMac, Router>,
@@ -686,7 +721,7 @@ where
         ZigbeeNode::new(device, security, profile),
         PersistentChildren::new(children),
         &POLICY,
-        RouterParts::new(PlugStatus::new(world.clone()), NoSupervisor, world.clone()),
+        RouterParts::new(PlugStatus::new(world.clone()), world.clone(), world.clone()),
     )
     .unwrap();
     PlugRouterApp::new(parent, TestMeter::default(), world.clone())
@@ -1373,4 +1408,127 @@ fn the_end_device_frontend_shares_the_same_behavior() {
     assert!(world.relay_on());
     block_on(app.step()).unwrap();
     assert!(app.end_device().node().profile().component().is_on());
+}
+
+/// End `app` after an error. Returns when it resets.
+fn end<S: SecurityStateStore + SpareSector, C: ChildTableStore + SpareSector>(
+    app: &mut TestApp<'_, S, C>,
+    error: PlugRouterError,
+) {
+    let reset = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(app.fatal(error));
+    }));
+    assert_eq!(reset.unwrap_err().downcast_ref::<&str>(), Some(&"reset"));
+}
+
+/// The network application does not run in the router's pause, and the pause
+/// must not begin with a closed relay or with a permit to close it.
+#[test]
+fn after_an_error_the_relay_opens_before_the_pause_and_the_reset() {
+    joined_plug!(app, world);
+    command(&mut app, true);
+    settle(&mut app, &world);
+    assert!(world.relay_on());
+    assert!(world.stored().restores());
+    world.clear_order();
+    world.world.borrow_mut().keeps_pressing = true;
+    let before = app.router().node().device().mac().monotonic_micros();
+
+    end(
+        &mut app,
+        PlugRouterError::Router(router_app::RouterAppError::NotInitialized),
+    );
+
+    let relay_off = world.position("relay-off");
+    let withdrawn = world.position("withdrawn");
+    let receiver_off = world.position("receiver-off");
+    assert!(relay_off < receiver_off && withdrawn < receiver_off);
+    let order = world.order.borrow();
+    let slices = order.iter().filter(|event| **event == "pause").count();
+    assert_eq!(slices as u32 * PAUSE_SLICE_MS, 30_000);
+    assert_eq!(order.iter().filter(|event| **event == "reset").count(), 1);
+    assert_eq!(order.last(), Some(&"reset"));
+    drop(order);
+    let mac = app.router().node().device().mac();
+    assert_eq!(
+        mac.monotonic_micros().wrapping_sub(before),
+        router_app::FAULT_RESET_PAUSE_US
+    );
+    assert_eq!(
+        block_on(mac.mlme_get(PibAttribute::MacRxOnWhenIdle)),
+        Ok(PibValue::Bool(false))
+    );
+    // Thirty presses and a good meter have not closed it, and the interrupt
+    // still feeds the watchdog.
+    assert!(!world.relay_on());
+    assert!(world.world.borrow().outputs.feed_watchdog);
+    // Nor does anything after the restart.
+    assert!(!world.stored().restores());
+    let next = world.watchdog_reset();
+    next.run(5_000);
+    assert!(!next.relay_on());
+}
+
+/// Only the plug itself must not close the relay after an error. The user can.
+#[test]
+fn after_the_restart_the_button_and_a_command_close_the_relay_as_usual() {
+    joined_plug!(app, world);
+    command(&mut app, true);
+    settle(&mut app, &world);
+    assert!(world.relay_on());
+    end(&mut app, PlugRouterError::Storage(StorageError));
+
+    // The button, before any network.
+    let next = world.watchdog_reset();
+    next.run(5_000);
+    assert_eq!((next.relay_on(), next.fault()), (false, None));
+    next.press(100);
+    next.run(5_000);
+    assert!(next.relay_on());
+
+    // A command from the network.
+    {
+        joined_plug!(app, next, world.watchdog_reset());
+        assert!(!next.relay_on() && !attribute_on(&app));
+        command(&mut app, true);
+        settle(&mut app, &next);
+        assert!(next.relay_on() && attribute_on(&app));
+    }
+
+    // The third restart in a row latches a fault. As after a trip, one press
+    // clears it and the next one closes the relay.
+    let third = world.watchdog_reset().watchdog_reset().watchdog_reset();
+    third.run(5_000);
+    assert_eq!(third.fault(), Some(Fault::RepeatedResets));
+    third.press(100);
+    third.run(5_000);
+    assert_eq!((third.relay_on(), third.fault()), (false, None));
+    third.press(100);
+    third.run(5_000);
+    assert!(third.relay_on());
+}
+
+/// The permit cannot be withdrawn: the relay is open all the same, the router
+/// does not get to its reset, and the interrupt lets the watchdog end it.
+#[test]
+fn a_flash_that_refuses_the_withdrawal_ends_in_the_watchdog() {
+    joined_plug!(app, world);
+    command(&mut app, true);
+    settle(&mut app, &world);
+    assert!(world.relay_on());
+    world.flash.cut_after(0);
+    world.clear_order();
+    let mut context = Context::from_waker(Waker::noop());
+    {
+        let mut fatal = std::pin::pin!(app.fatal(PlugRouterError::Storage(StorageError)));
+        assert!(fatal.as_mut().poll(&mut context).is_pending());
+        assert!(!world.relay_on());
+        for _ in 0..200 {
+            world.run(1_000);
+            assert!(fatal.as_mut().poll(&mut context).is_pending());
+        }
+    }
+    assert!(!world.relay_on());
+    assert!(!world.world.borrow().outputs.feed_watchdog);
+    assert!(!world.happened("receiver-off") && !world.happened("reset"));
 }

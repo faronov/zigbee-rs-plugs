@@ -92,7 +92,7 @@ Their only difference is the statically selected network frontend.
 ### `PlugRouterApp`
 
 `PlugRouterApp` wraps
-[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce/apps/router/src/app.rs).
+[`router_app::ParentRouterApp`](https://github.com/faronov/zigbee-rs/blob/8c020f998f0f36a0061a60ed2b39473ddfd58c35/apps/router/src/app.rs).
 It requires:
 
 - a `ParentMacDriver`;
@@ -105,7 +105,7 @@ before parent service begins. The TLSR8258 products use this composition.
 ### `AlwaysOnEndDevicePlugApp`
 
 `AlwaysOnEndDevicePlugApp` wraps
-[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce/apps/router/src/app.rs).
+[`router_app::AlwaysOnEndDeviceApp`](https://github.com/faronov/zigbee-rs/blob/8c020f998f0f36a0061a60ed2b39473ddfd58c35/apps/router/src/app.rs).
 It needs only `MacDriver`, and its role is statically
 `zigbee_runtime::role::EndDevice`.
 
@@ -328,8 +328,9 @@ retry:
 If that store fails, security reset, child clear, and steering
 do not start. If security or child persistence fails, steering is not entered.
 Both firmware roots treat the returned error as fatal and force the relay output
-inactive. The TLSR8258 plugs then restart with the relay open; see
-[`safety.md`](safety.md#watchdog).
+inactive. The TLSR8258 plugs then restart with the relay open, see
+[End after an error](#end-after-an-error). The EFR32 proof halts; it has no
+watchdog.
 
 The erase rules follow from that ordering:
 
@@ -342,6 +343,36 @@ The erase rules follow from that ordering:
 - never erase an EFR32 bootloader region or a TLSR8258 factory/read-only region;
 - never full-chip erase a device without first preserving all identity,
   calibration, and rollback-required data.
+
+## End after an error
+
+`PlugRouterApp::fatal` runs after the first error of `initialize` or `step`, in this
+order:
+
+1. The relay opens, and nothing closes it any more: no command, no press, no reading.
+2. The stored permit to close it is withdrawn. If the flash refuses, this step does
+   not end; the control interrupt repeats it and, after 180 s without the main loop,
+   lets the watchdog restart the chip.
+3. The core's `fatal` turns the receiver off, so that children look for another
+   parent, and waits 30 seconds. A fault that lasts would otherwise restart the plug
+   every few seconds, and each start writes to the flash.
+4. The watchdog restarts the chip.
+
+The control interrupt runs until step 4, so protection, metering, button and LED do
+not depend on the application loop, which stands still in the pause. The core's
+`fatal` must never be called directly: it knows nothing of the relay.
+
+After the restart the plug does not close the relay by itself, with any start-up
+setting. The button or a command closes it as usual. The third such restart without an
+hour of healthy running latches a fault; one press clears it, and the relay closes
+after that ([`safety.md`](safety.md#fail-safe-relay-behavior)). This rests on the retained mark
+in the analog registers `0x3a` and `0x3b`. On a TLSR8258 module the mark survived the
+watchdog and the software reset, but only the watchdog reset sets the chip's
+watchdog flag. So the plug ends with the watchdog.
+
+Host tests prove the order, the pause and the refused withdrawal. A panic or a stack
+overflow does not come this way: it opens the relay and restarts after 4 s without
+the pause.
 
 ## Fail-safe output behavior
 
@@ -364,7 +395,7 @@ and electrical validation.
 ## Core revision
 
 Every manifest pins the same immutable core commit,
-[`f23c5dd`](https://github.com/faronov/zigbee-rs/tree/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce),
+[`8c020f9`](https://github.com/faronov/zigbee-rs/tree/8c020f998f0f36a0061a60ed2b39473ddfd58c35),
 except `firmware/tuya-return`. That loader keeps the core and the board crate it was
 rehearsed with, because only that image may be sent; a new HAL changes its bytes even
 where the loader does not use what is new.
@@ -373,44 +404,10 @@ gate always matches the pinned core.
 
 ### Before the next core update
 
-**1. The end after an error: relay open, then the pause, then the reset.**
-
-From zigbee-rs#211 on, `fatal` of the core's router applications turns the
-receiver off, waits 30 seconds and then resets the chip. The application loop
-does not run in that time.
-
-This firmware does not call it. `drive` in `firmware/tlsr8258-plug/src/app.rs` ends
-at the first error, and `local_control::stop` opens the relay, waits until the
-stored permit is withdrawn, and lets the watchdog restart the chip after 4 s.
-
-- **Keep that order.** `fatal` must not run before the relay is open and the permit
-  is withdrawn. And not as the products are built now: they pass `NoSupervisor`,
-  whose `reset` never resets.
-- **Take over the pause.** A fault that lasts restarts the plug every few seconds
-  today, and each start writes to the flash. Wait 30 s after the relay is open and
-  the permit is withdrawn. The control interrupt keeps running, so protection,
-  LED and watchdog go on; with the relay open it stops feeding only after 180 s without
-  the main loop.
-- **Host test for the order:** relay open and permit withdrawn, then the pause, then
-  exactly one reset. During the pause no press, no command and no reading closes
-  the relay. If the flash refuses the withdrawal, the relay is open all the same and
-  the watchdog ends it. The order lives in the firmware crate now, where no host
-  test reaches it, so it has to move first.
-- **The relay after that restart: it stays open, with any start-up setting,** and the
-  third such restart without an hour of healthy running latches a fault. This is the
-  rule of today ("Restart after a fatal error, with any setting" in
-  [safety.md](safety.md#fail-safe-relay-behavior)); the pause does not change it.
-- **Which reset:** the rule rests on the retained mark in the analog registers `0x3a`
-  and `0x3b`. The datasheet says that they survive the watchdog and the software
-  reset. Only the watchdog reset was seen on a chip. Until the software reset was
-  too, end with the watchdog.
-
-The EFR32 proof halts after an error, with the relay output off. It has no watchdog.
-
-**2. Radio changes that come with it.** zigbee-rs#209: a frame received after a clear
-channel check makes that check old. zigbee-rs#207: the order of a poll's frames;
-the receive queue keeps seven frames instead of eight. Neither ran on a TLSR8258 yet.
-
-**3. Measure again:** RAM (424 B are left; the agreed limit is 400 B), the stack gate, and
-whether the plug still reads what the pinned core stored (zigbee-rs#197 touches the
-stored network keys).
+- Measure again: RAM (the agreed limit is 400 B left), the stack gate, and the layout.
+- Read the core's changes since the pin for anything that runs without the control
+  interrupt, or that writes to flash outside the core's journals.
+- Check that the plug still reads what the pinned core stored.
+- Not on hardware yet with this core: the [end after an error](#end-after-an-error) in
+  the plug's own firmware, the receive order of polls (zigbee-rs#207), and several
+  TLSR8258 routers that wait for the same frame (CSMA-CA).

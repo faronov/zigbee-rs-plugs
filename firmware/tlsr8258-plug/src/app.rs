@@ -9,14 +9,13 @@
 //! once, as in the zigbee-rs TB-04 router. On the SVC stack they would be
 //! permanent occupants that neither the linker nor the stack gate can see.
 
+use core::convert::Infallible;
 use core::future::Future;
 use core::mem::{MaybeUninit, size_of};
 use core::pin::Pin;
 
 use plug_router_app::{AllowedMoments, PlugRouterApp, PlugStatus, Prepared};
-use router_app::{
-    NoDiagnostics, NoSupervisor, ParentRouterApp, PersistentChildren, RouterParts, RouterPolicy,
-};
+use router_app::{NoDiagnostics, ParentRouterApp, PersistentChildren, RouterParts, RouterPolicy};
 use tlsr8258_hal::flash::{FlashLock, limit_writes, make_writable};
 use tlsr8258_hal::gpio;
 use tlsr8258_hal::root::RootSlot;
@@ -37,7 +36,7 @@ use zigbee_runtime::profile::{ApplicationProfile, DeviceProfile, SmartPlugReport
 use zigbee_runtime::role::Router;
 use zigbee_zcl::clusters::basic::PowerSource;
 
-use crate::local_control::{self, TlsrLocalControl};
+use crate::local_control::{self, PlugSupervisor, TlsrLocalControl};
 use crate::meter::{self, Bl0942Meter};
 use crate::plug_platform::TlsrClock;
 use crate::product::{self, board};
@@ -61,7 +60,7 @@ type PlugApp = PlugRouterApp<
     SecurityStore,
     ChildStore,
     TlsrLocalControl,
-    NoSupervisor,
+    PlugSupervisor,
     NoDiagnostics,
     Bl0942Meter,
     TlsrClock,
@@ -75,7 +74,7 @@ static APP_SLOT: RootSlot<{ size_of::<PlugApp>() }> = RootSlot::new();
 /// The root future's type is unnameable, so its size is fixed here and
 /// [`place`] proves at compile time that it fits without waste.
 static FUTURE_SLOT: RootSlot<FUTURE_SLOT_BYTES> = RootSlot::new();
-const FUTURE_SLOT_BYTES: usize = 4_296;
+const FUTURE_SLOT_BYTES: usize = 3_712;
 const ROOT_SLOT_SLACK: usize = 64;
 
 fn place<T: 'static, const N: usize>(slot: &'static RootSlot<N>, value: T) -> &'static mut T {
@@ -218,7 +217,7 @@ fn build_app(
         &ROUTER_POLICY,
         RouterParts::new(
             PlugStatus::new(TlsrLocalControl),
-            NoSupervisor,
+            PlugSupervisor,
             NoDiagnostics,
         ),
     ) else {
@@ -234,14 +233,12 @@ fn build_app(
 pub fn run() -> ! {
     stack_guard::arm();
     let future = init();
-    // The root future lives in `FUTURE_SLOT` and never moves once pinned. It
-    // completes only on a fatal error.
-    let _ = tlsr8258_rt::block_on_pinned(future);
-    local_control::stop()
+    // The root future lives in `FUTURE_SLOT` and never moves once pinned.
+    match tlsr8258_rt::block_on_pinned(future) {}
 }
 
 #[inline(never)]
-fn init() -> Pin<&'static mut impl Future> {
+fn init() -> Pin<&'static mut impl Future<Output = Infallible>> {
     let Some(resources) = board::BoardResources::take() else {
         loop {
             core::hint::spin_loop();
@@ -334,14 +331,19 @@ fn init() -> Pin<&'static mut impl Future> {
     unsafe { Pin::new_unchecked(future) }
 }
 
-/// Run the plug until its first fatal error.
-async fn drive(app: &'static mut PlugApp, gp_sectors: &'static GpSectors) {
-    if app.initialize().await.is_err() {
-        return;
-    }
-    while app.step().await.is_ok() {
-        // The app prepares its other journals. It does not see this one.
-        gp_sectors.prepare();
-        stack_guard::check();
-    }
+/// Run the plug. After the first fatal error the relay opens, and the plug
+/// restarts after a pause ([`PlugRouterApp::fatal`]).
+async fn drive(app: &'static mut PlugApp, gp_sectors: &'static GpSectors) -> Infallible {
+    let error = match app.initialize().await {
+        Err(error) => error,
+        Ok(()) => loop {
+            if let Err(error) = app.step().await {
+                break error;
+            }
+            // The app prepares its other journals. It does not see this one.
+            gp_sectors.prepare();
+            stack_guard::check();
+        },
+    };
+    app.fatal(error).await
 }

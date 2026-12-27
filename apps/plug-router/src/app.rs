@@ -1,6 +1,7 @@
 //! Smart-plug state machine layered on a statically selected router frontend.
 
-use core::future::Future;
+use core::future::{Future, poll_fn};
+use core::task::Poll;
 
 use router_app::{AlwaysOnEndDeviceApp, Diagnostics, RouterAppError, StepEvents, Supervisor};
 #[cfg(feature = "router")]
@@ -16,7 +17,7 @@ use zigbee_runtime::child_store::ChildTableStore;
 use zigbee_runtime::profile::DeviceProfile;
 #[cfg(feature = "router")]
 use zigbee_runtime::role::Router;
-use zigbee_runtime::security_store::SecurityStateStore;
+use zigbee_runtime::security_store::{SecurityStateStore, SecurityStoreError};
 
 use crate::capabilities::{LocalControl, PlugClock};
 use crate::journal::SpareSector;
@@ -51,6 +52,18 @@ impl From<RouterAppError> for PlugRouterError {
     }
 }
 
+/// For the router's status and diagnostics only.
+impl From<PlugRouterError> for RouterAppError {
+    fn from(error: PlugRouterError) -> Self {
+        match error {
+            PlugRouterError::AlreadyInitialized => Self::AlreadyInitialized,
+            PlugRouterError::NotInitialized => Self::NotInitialized,
+            PlugRouterError::Router(error) => error,
+            PlugRouterError::Storage(StorageError) => Self::Security(SecurityStoreError::Hardware),
+        }
+    }
+}
+
 impl From<StorageError> for PlugRouterError {
     fn from(error: StorageError) -> Self {
         Self::Storage(error)
@@ -81,6 +94,8 @@ trait PlugNetworkFrontend {
     fn initialize_frontend(&mut self) -> impl Future<Output = Result<(), RouterAppError>> + '_;
     fn step_frontend(&mut self) -> impl Future<Output = Result<StepEvents, RouterAppError>> + '_;
     async fn urgent_factory_reset_frontend(&mut self) -> Result<(), RouterAppError>;
+    /// Receiver off, a pause, and [`Supervisor::reset`].
+    async fn fatal_frontend(&mut self, error: RouterAppError) -> !;
     /// See [`SpareSector::prepare`].
     fn prepare_journals(&mut self);
 }
@@ -130,6 +145,10 @@ where
         }
     }
 
+    async fn fatal_frontend(&mut self, error: RouterAppError) -> ! {
+        self.fatal(error).await
+    }
+
     fn prepare_journals(&mut self) {
         self.node_mut().device_and_security_store_mut().1.prepare();
         self.children_mut().store_mut().prepare();
@@ -176,6 +195,10 @@ where
         } else {
             self.urgent_factory_reset_and_recommission().await
         }
+    }
+
+    async fn fatal_frontend(&mut self, error: RouterAppError) -> ! {
+        self.fatal(error).await
     }
 
     fn prepare_journals(&mut self) {
@@ -405,6 +428,30 @@ where
             factory_reset,
         })
     }
+
+    /// See [`PlugRouterApp::fatal`].
+    async fn fatal(&mut self, error: PlugRouterError) -> ! {
+        self.router
+            .local_mut()
+            .with_control(|control, now_ms| control.shut_down(now_ms));
+        // Every use of the control service tries again.
+        while !self
+            .router
+            .local_mut()
+            .with_control(|control, _| control.is_secured())
+        {
+            let mut polled = false;
+            poll_fn(|context| {
+                if core::mem::replace(&mut polled, true) {
+                    return Poll::Ready(());
+                }
+                context.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+        }
+        self.router.fatal_frontend(error.into()).await
+    }
 }
 
 /// Child-capable smart-plug frontend for MACs with audited parent support.
@@ -480,6 +527,17 @@ where
     pub async fn step(&mut self) -> Result<PlugStepOutcome, PlugRouterError> {
         self.core.step().await
     }
+
+    /// End after an error of [`Self::initialize`] or [`Self::step`]: open the
+    /// relay for good, withdraw the stored permit to close it, and only then
+    /// do what the router does after an error: receiver off, a pause
+    /// ([`router_app::FAULT_RESET_PAUSE_US`]), [`Supervisor::reset`].
+    ///
+    /// This is no pass of the main loop: if the flash keeps refusing the
+    /// withdrawal, the control interrupt stops feeding the watchdog.
+    pub async fn fatal(&mut self, error: PlugRouterError) -> ! {
+        self.core.fatal(error).await
+    }
 }
 
 /// Conformant always-on End Device smart-plug frontend.
@@ -549,5 +607,16 @@ where
 
     pub async fn step(&mut self) -> Result<PlugStepOutcome, PlugRouterError> {
         self.core.step().await
+    }
+
+    /// End after an error of [`Self::initialize`] or [`Self::step`]: open the
+    /// relay for good, withdraw the stored permit to close it, and only then
+    /// do what the router does after an error: receiver off, a pause
+    /// ([`router_app::FAULT_RESET_PAUSE_US`]), [`Supervisor::reset`].
+    ///
+    /// This is no pass of the main loop: if the flash keeps refusing the
+    /// withdrawal, the control interrupt stops feeding the watchdog.
+    pub async fn fatal(&mut self, error: PlugRouterError) -> ! {
+        self.core.fatal(error).await
     }
 }
