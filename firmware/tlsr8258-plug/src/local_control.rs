@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use bl0942::{Calibration, Link, LinkEvent, Port, PortError, RawFrame};
 use plug_router_app::LocalControl;
+use router_app::Supervisor;
 use tlsr8258_hal::gpio::Pin;
 use tlsr8258_hal::uart::Uart;
 use tlsr8258_hal::{mmio, pm, timer, watchdog};
@@ -350,17 +351,21 @@ impl LocalControl for TlsrLocalControl {
     }
 }
 
-/// The application ended with an error: relay off, and a restart as in
-/// [`enter_fault`], but only once the flash agrees.
-///
-/// The interrupt still runs and repeats the withdrawal. A power cut before the
-/// restart then finds nothing that closes the relay. If the flash keeps
-/// refusing, the interrupt stops feeding the watchdog, as for any main loop
-/// that does not come back.
-pub fn stop() -> ! {
-    TlsrLocalControl.with_control(|control, now_ms| control.shut_down(now_ms));
-    while !with_state(|control, _| control.service.is_secured()) {}
-    enter_fault()
+/// The control interrupt feeds the watchdog, not the router application.
+pub struct PlugSupervisor;
+
+impl Supervisor for PlugSupervisor {
+    fn heartbeat(&mut self) {}
+
+    fn max_wait_ms(&self) -> Option<u32> {
+        None
+    }
+
+    /// [`plug_router_app::PlugRouterApp::fatal`] has opened the relay and
+    /// withdrawn the permit.
+    fn reset(&mut self) -> ! {
+        enter_fault()
+    }
 }
 
 /// Fatal error: relay off, fault LED on, and a restart by the watchdog.

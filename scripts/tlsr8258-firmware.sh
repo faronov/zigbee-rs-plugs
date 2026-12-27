@@ -136,7 +136,7 @@ verify_symbols() {
         "zigbee_runtime::gp_store::GpProxyJournal"
         "zigbee_mac::soft_mac::parent::Parent<8, 8, 0>"
         "::handle_parent_command"
-        "::queue_pending_child_update"
+        "::notify_trust_center_of_child"
         "::service_pending_child_removal"
         "zigbee_nwk::NwkLayer"
     )

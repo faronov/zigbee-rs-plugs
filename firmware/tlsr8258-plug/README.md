@@ -37,7 +37,7 @@ explicitly enable parent capability.
 ## Required core revision and toolchain
 
 The manifests fetch the core crates from immutable `zigbee-rs` revision
-[`f23c5dd2c9b593df7303751a8bf2d62a52ad37ce`](https://github.com/faronov/zigbee-rs/tree/f23c5dd2c9b593df7303751a8bf2d62a52ad37ce);
+[`8c020f998f0f36a0061a60ed2b39473ddfd58c35`](https://github.com/faronov/zigbee-rs/tree/8c020f998f0f36a0061a60ed2b39473ddfd58c35);
 no adjacent checkout is required.
 
 Firmware builds require the modern-tc32
@@ -130,14 +130,14 @@ replace the stock bootloader.
 
 ## Current measured builds
 
-Local measurements of 2026-12-25 with zigbee-rs core `f23c5dd`,
+Local measurements of 2026-12-27 with zigbee-rs core `8c020f9`,
 `tc32-1.98.1-20261003-31a272` and LLVM tail merging. Every entry passed all
 gates. They are build evidence, not release identifiers or hardware proof.
 
 | Product | Image | Headroom to `0x64000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
 |---|---:|---:|---:|---:|---:|
-| `tz3000-w0qqde0g` | 343,676 B | 65,924 B | 3,412 B | 39,448 B | **424 B** |
-| `tz3000-gjnozsaz-1m` | 343,676 B | 65,924 B | 3,412 B | 39,448 B | **424 B** |
+| `tz3000-w0qqde0g` | 339,736 B | 69,864 B | 3,412 B | 38,456 B | **1,416 B** |
+| `tz3000-gjnozsaz-1m` | 339,736 B | 69,864 B | 3,412 B | 38,456 B | **1,416 B** |
 
 Static RAM counts from `0x840000` and includes the RAM code, the 2,304 B
 instruction cache, all long-lived objects and the radio DMA buffers. Above it
@@ -156,7 +156,7 @@ sleepy children.
 Both images are a Green Power Proxy Basic on endpoint 242 and keep the Proxy
 Table in flash. A change counts only
 [once it is stored](../../docs/safety.md#flash-and-the-control-interrupt).
-Bindings and groups are not stored yet: that needs about 1 KB more than is left.
+Bindings and groups are not stored yet: that needs about 1.4 KB, all that is left.
 
 Two choices make room without touching the router tables:
 
@@ -172,7 +172,7 @@ Shrinking the router would cost:
 
 | Saving | Costs |
 |---|---|
-| 40 B | one of 32 neighbour/child entries |
+| 32 B | one of 32 neighbour/child entries |
 | 18 B | one of 32 routes, with its bookkeeping |
 | 144 B | one of 8 frames held for sleepy children |
 
@@ -236,9 +236,10 @@ The linked-image gate proves that every product image contains:
 `scripts/tlsr8258-firmware.sh` also fails the build if the SRAM-resident flash
 routines call into flash, if less than 4 KiB separates static RAM from the
 stack guard, or if a statically analyzed call chain outgrows its budget. The
-worst chain is 13,848 B of the 20,480 B stack, and 572 B of the 1 KiB interrupt
+worst chain is 12,088 B of the 20,480 B stack, and 580 B of the 1 KiB interrupt
 stack, including the flash voltage guard. This is a static bound. On a module
-without a meter 10,720 B and 516 B were used in 6.5 hours.
+without a meter 10,720 B and 516 B were used in 6.5 hours, with the earlier core
+`f23c5dd`, whose static bound was 13,848 B and 572 B.
 
 It proves that the image omits:
 
