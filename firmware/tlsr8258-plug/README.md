@@ -37,7 +37,7 @@ explicitly enable parent capability.
 ## Required core revision and toolchain
 
 The manifests fetch the core crates from immutable `zigbee-rs` revision
-[`8c020f998f0f36a0061a60ed2b39473ddfd58c35`](https://github.com/faronov/zigbee-rs/tree/8c020f998f0f36a0061a60ed2b39473ddfd58c35);
+[`8ecde59ea266b2c819bb705d2f7dab9aee805b8b`](https://github.com/faronov/zigbee-rs/tree/8ecde59ea266b2c819bb705d2f7dab9aee805b8b);
 no adjacent checkout is required.
 
 Firmware builds require the modern-tc32
@@ -130,14 +130,14 @@ replace the stock bootloader.
 
 ## Current measured builds
 
-Local measurements of 2026-12-27 with zigbee-rs core `8c020f9`,
+Local measurements of 2026-12-28 with zigbee-rs core `8ecde59`,
 `tc32-1.98.1-20261003-31a272` and LLVM tail merging. Every entry passed all
 gates. They are build evidence, not release identifiers or hardware proof.
 
 | Product | Image | Headroom to `0x64000` | RAM code | Static RAM | RAM left above the 4 KiB gap |
 |---|---:|---:|---:|---:|---:|
-| `tz3000-w0qqde0g` | 339,736 B | 69,864 B | 3,412 B | 38,456 B | **1,416 B** |
-| `tz3000-gjnozsaz-1m` | 339,736 B | 69,864 B | 3,412 B | 38,456 B | **1,416 B** |
+| `tz3000-w0qqde0g` | 341,272 B | 68,328 B | 3,412 B | 38,512 B | **1,360 B** |
+| `tz3000-gjnozsaz-1m` | 341,272 B | 68,328 B | 3,412 B | 38,512 B | **1,360 B** |
 
 Static RAM counts from `0x840000` and includes the RAM code, the 2,304 B
 instruction cache, all long-lived objects and the radio DMA buffers. Above it
@@ -156,7 +156,7 @@ sleepy children.
 Both images are a Green Power Proxy Basic on endpoint 242 and keep the Proxy
 Table in flash. A change counts only
 [once it is stored](../../docs/safety.md#flash-and-the-control-interrupt).
-Bindings and groups are not stored yet: that needs about 1.4 KB, all that is left.
+Bindings and groups are not stored yet: that needs about 1.4 KB, more than is left.
 
 Two choices make room without touching the router tables:
 
@@ -236,7 +236,7 @@ The linked-image gate proves that every product image contains:
 `scripts/tlsr8258-firmware.sh` also fails the build if the SRAM-resident flash
 routines call into flash, if less than 4 KiB separates static RAM from the
 stack guard, or if a statically analyzed call chain outgrows its budget. The
-worst chain is 12,088 B of the 20,480 B stack, and 580 B of the 1 KiB interrupt
+worst chain is 12,104 B of the 20,480 B stack, and 580 B of the 1 KiB interrupt
 stack, including the flash voltage guard. This is a static bound. On a module
 without a meter 10,720 B and 516 B were used in 6.5 hours, with the earlier core
 `f23c5dd`, whose static bound was 13,848 B and 572 B.
